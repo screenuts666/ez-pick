@@ -1,0 +1,11 @@
+# Python / Build
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.spec
+
+# Runtime cache & live state
+17lands_cache_*.json
+latest_state.json

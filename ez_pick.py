@@ -1,0 +1,2219 @@
+"""
+ez-pick — Real-Time MTG Arena Draft Assistant, Auto-Deckbuilder & Match Tracker
+Reads MTG Arena Player.log in real time (<30ms), decodes cards from the local MTGA SQLite DB,
+merges live 17Lands data, and scores every pack in <1ms based on the WHOLE deck strategy.
+
+Launch modes:
+  ez-pick.exe          -> Opens the overlay immediately.
+  ez-pick.exe --auto   -> Silent standby mode: auto-shows when MTGA opens, auto-hides when MTGA closes.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import glob
+import json
+import os
+import random
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Set, Tuple
+import tkinter as tk
+from tkinter import ttk
+
+
+# ---------------------------------------------------------------------------
+# App Identity & Paths
+# ---------------------------------------------------------------------------
+
+APP_NAME = "ez-pick"
+APP_VERSION = "1.0.0"
+
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    APP_EXECUTABLE = os.path.abspath(sys.executable)
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+    APP_EXECUTABLE = os.path.abspath(__file__)
+
+DATA_DIR = APP_DIR
+if not os.access(DATA_DIR, os.W_OK):
+    DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", APP_DIR), "ez-pick")
+    os.makedirs(DATA_DIR, exist_ok=True)
+
+STATE_EXPORT_PATH = os.path.join(DATA_DIR, "latest_state.json")
+LOG_PATH = os.path.join(
+    os.environ.get("USERPROFILE", ""),
+    r"AppData\LocalLow\Wizards Of The Coast\MTGA\Player.log",
+)
+STARTUP_DIR = os.path.join(
+    os.environ.get("APPDATA", ""),
+    r"Microsoft\Windows\Start Menu\Programs\Startup",
+)
+STARTUP_SHORTCUT = os.path.join(STARTUP_DIR, "ez-pick.lnk")
+
+MTGA_SEARCH_DIRS = [
+    r"C:\Program Files (x86)\Steam\steamapps\common\MTGA",
+    r"C:\Program Files\Wizards of the Coast\MTGA",
+    r"C:\Program Files (x86)\Wizards of the Coast\MTGA",
+    r"D:\SteamLibrary\steamapps\common\MTGA",
+]
+
+COLOR_MAP = {"1": "W", "2": "U", "3": "B", "4": "R", "5": "G"}
+COLOR_ITALIAN = {"W": "Bianco", "U": "Blu", "B": "Nero", "R": "Rosso", "G": "Verde"}
+BASIC_LAND_NAME = {"W": "Plains", "U": "Island", "B": "Swamp", "R": "Mountain", "G": "Forest"}
+RARITY_MAP = {0: "T", 1: "L", 2: "C", 3: "U", 4: "R", 5: "M"}
+RARITY_COLOR = {
+    "M": "#ff6b35",
+    "R": "#f5c542",
+    "U": "#9bb7d4",
+    "C": "#c8ccd4",
+    "L": "#8a919e",
+    "T": "#6b7280",
+}
+MANA_BG = {
+    "W": "#f4f1d6",
+    "U": "#4da6ff",
+    "B": "#9b72cf",
+    "R": "#f26457",
+    "G": "#4cc37b",
+    "M": "#e0b34c",
+    "C": "#9ca3af",
+}
+MANA_FG = {
+    "W": "#111318",
+    "U": "#0b1220",
+    "B": "#f8fafc",
+    "R": "#111318",
+    "G": "#09170f",
+    "M": "#111318",
+    "C": "#111318",
+}
+
+# Star Trek (TRK) color-pair archetypes: (Name, keywords, target_creatures, target_2drops, is_aggro)
+TRK_ARCHETYPES: Dict[Tuple[str, str], Tuple[str, List[str], int, int, bool]] = {
+    ("W", "U"): ("Spacecraft / Artificers", ["spacecraft", "artificer", "artifact", "station", "crew", "flying"], 14, 5, False),
+    ("W", "B"): ("Borg / Artifact Creatures", ["borg", "artifact", "artifact creature", "assimilat", "token"], 16, 6, False),
+    ("W", "R"): ("Command / Aggro Power", ["command", "power", "attack", "first strike", "haste", "token", "klingon"], 16, 7, True),
+    ("W", "G"): ("Doctors / +1/+1 Counters", ["doctor", "+1/+1 counter", "counter", "life", "vigilance"], 16, 6, False),
+    ("U", "B"): ("Dilemma / Control", ["dilemma", "choose", "counter target", "draw", "destroy", "surveil"], 12, 4, False),
+    ("U", "R"): ("Scientists / Spells", ["scientist", "instant", "sorcery", "noncreature", "draw", "prowess", "cast"], 12, 5, False),
+    ("B", "R"): ("Klingons / Sacrifice", ["klingon", "dies", "sacrifice", "damage", "menace", "haste"], 16, 6, True),
+    ("B", "G"): ("Archaeology / Graveyard", ["graveyard", "mill", "return", "archaeolog", "exile", "from your graveyard"], 15, 5, False),
+    ("R", "G"): ("Away Team / Landfall", ["landfall", "land", "enters", "search your library for a", "trample", "ramp"], 16, 5, False),
+    ("U", "G"): ("Exploration / Value", ["explore", "draw", "land", "counter", "modal", "flash", "beam"], 14, 5, False),
+}
+
+
+# ---------------------------------------------------------------------------
+# Windows Helpers (MTGA Detection, Single Instance, Startup Shortcut)
+# ---------------------------------------------------------------------------
+
+def is_mtga_running() -> bool:
+    """Zero-overhead Win32 check for the MTGA window (no subprocess spawned)."""
+    if sys.platform != "win32":
+        return True
+    try:
+        hwnd = ctypes.windll.user32.FindWindowW(None, "MTGA")
+        return bool(hwnd)
+    except Exception:
+        return True
+
+
+def acquire_single_instance_mutex() -> Optional[int]:
+    """Prevents duplicate ez-pick instances; brings existing window to front if already open."""
+    if sys.platform != "win32":
+        return 1
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.CreateMutexW(None, False, "Local\\ez_pick_mtga_overlay_mutex")
+        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            # If user manually launched ez-pick while an instance exists, bring it to front
+            user32 = ctypes.windll.user32
+            hwnd = user32.FindWindowW(None, f"{APP_NAME} — MTGA Draft Overlay")
+            if hwnd:
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+            return None
+        return int(handle)
+    except Exception:
+        return 1
+
+
+def is_autostart_enabled() -> bool:
+    return os.path.exists(STARTUP_SHORTCUT)
+
+
+def set_autostart(enabled: bool) -> bool:
+    """Creates or removes the Windows Startup shortcut for `ez-pick --auto`."""
+    if sys.platform != "win32":
+        return False
+    try:
+        if not enabled:
+            if os.path.exists(STARTUP_SHORTCUT):
+                os.remove(STARTUP_SHORTCUT)
+            return True
+
+        os.makedirs(STARTUP_DIR, exist_ok=True)
+        if getattr(sys, "frozen", False):
+            target = APP_EXECUTABLE
+            args = "--auto"
+            workdir = APP_DIR
+        else:
+            # Prefer ez-pick.exe if built in dist/, otherwise pyw ez_pick.py
+            dist_exe = os.path.join(APP_DIR, "dist", "ez-pick.exe")
+            root_exe = os.path.join(APP_DIR, "ez-pick.exe")
+            if os.path.exists(root_exe):
+                target, args, workdir = root_exe, "--auto", APP_DIR
+            elif os.path.exists(dist_exe):
+                target, args, workdir = dist_exe, "--auto", os.path.dirname(dist_exe)
+            else:
+                target = "pyw.exe"
+                args = f'"{APP_EXECUTABLE}" --auto'
+                workdir = APP_DIR
+
+        ps_cmd = (
+            f'$ws = New-Object -ComObject WScript.Shell; '
+            f'$sc = $ws.CreateShortcut("{STARTUP_SHORTCUT}"); '
+            f'$sc.TargetPath = "{target}"; '
+            f'$sc.Arguments = "{args}"; '
+            f'$sc.WorkingDirectory = "{workdir}"; '
+            f'$sc.Description = "ez-pick — Auto-open MTGA Draft Overlay"; '
+            f'$sc.Save()'
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+            check=True,
+            creationflags=0x08000000,  # CREATE_NO_WINDOW
+        )
+        return os.path.exists(STARTUP_SHORTCUT)
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Card Database
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CardInfo:
+    grp_id: int
+    name_en: str
+    name_it: str
+    expansion: str
+    rarity: str
+    mana_cost: str
+    cmc: int
+    colors: Tuple[str, ...]
+    color_identity: Tuple[str, ...]
+    types: Tuple[str, ...]
+    subtypes: Tuple[str, ...]
+    power: str
+    toughness: str
+    text_en: str
+    text_it: str
+
+    @property
+    def is_creature(self) -> bool:
+        return "Creature" in self.types
+
+    @property
+    def is_land(self) -> bool:
+        return "Land" in self.types
+
+    @property
+    def is_artifact(self) -> bool:
+        return "Artifact" in self.types
+
+    @property
+    def color_key(self) -> str:
+        if not self.colors:
+            return "C"
+        if len(self.colors) == 1:
+            return self.colors[0]
+        return "M"
+
+    @property
+    def color_str(self) -> str:
+        return "".join(self.colors) if self.colors else "C"
+
+    @property
+    def pt_str(self) -> str:
+        if self.power or self.toughness:
+            return f"{self.power}/{self.toughness}"
+        return ""
+
+    def pip_counts(self) -> Dict[str, int]:
+        counts = {c: 0 for c in "WUBRG"}
+        for tok in re.findall(r"\{([^}]+)\}", self.mana_cost):
+            for ch in tok:
+                if ch in counts:
+                    counts[ch] += 1
+        return counts
+
+
+def clean_mana(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    tokens = re.findall(r"o([A-Z0-9/]+|\([^)]+\))", raw)
+    if not tokens:
+        return raw.replace("o", "")
+    return "".join(f"{{{t}}}" for t in tokens)
+
+
+def clean_loc_text(s: Optional[str]) -> str:
+    if not s:
+        return ""
+    s = re.sub(r"<[^>]+>", "", s)
+    s = re.sub(r"\{o([^}]+)\}", r"{\1}", s)
+    s = re.sub(r"\{(\d+)o([WUBRG])\}", r"{\1}{\2}", s)
+    s = re.sub(
+        r"STATIONLEVEL\s*\[([^\]]+)\]\s*\[([^\]]*)\]\s*\[([^\]]*)\]",
+        lambda m: f"Station {m.group(1)}" + (f" ({m.group(2)})" if m.group(2) else "") + f": {m.group(3)}",
+        s,
+    )
+    return s.strip()
+
+
+def find_card_db() -> Optional[str]:
+    candidates = []
+    for base in MTGA_SEARCH_DIRS:
+        pattern = os.path.join(base, "MTGA_Data", "Downloads", "Raw", "Raw_CardDatabase_*.mtga")
+        candidates.extend(glob.glob(pattern))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return candidates[0]
+
+
+class CardDatabase:
+    def __init__(self) -> None:
+        self.cards: Dict[int, CardInfo] = {}
+        self.by_name: Dict[str, CardInfo] = {}
+        self.db_path = find_card_db()
+        if self.db_path:
+            self._load(self.db_path)
+
+    def _load(self, path: str) -> None:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        cur = con.cursor()
+        en_loc: Dict[int, str] = {}
+        for lid, txt in cur.execute("SELECT LocId, Loc FROM Localizations_enUS"):
+            if lid not in en_loc:
+                en_loc[lid] = clean_loc_text(txt)
+        it_loc: Dict[int, str] = {}
+        try:
+            for lid, txt in cur.execute("SELECT LocId, Loc FROM Localizations_itIT"):
+                if lid not in it_loc:
+                    it_loc[lid] = clean_loc_text(txt)
+        except Exception:
+            it_loc = en_loc
+
+        type_enum: Dict[str, str] = {}
+        subtype_enum: Dict[str, str] = {}
+        for etype, val, lid in cur.execute("SELECT Type, Value, LocId FROM Enums WHERE Type IN ('CardType', 'SubType')"):
+            label = en_loc.get(lid, "")
+            if etype == "CardType":
+                type_enum[str(val)] = label
+            elif etype == "SubType":
+                subtype_enum[str(val)] = label
+
+        query = """
+            SELECT GrpId, TitleId, ExpansionCode, Rarity, OldSchoolManaText,
+                   Colors, ColorIdentity, Types, Subtypes, Power, Toughness,
+                   AbilityIds, Order_CMCWithXLast
+            FROM Cards
+        """
+        for row in cur.execute(query):
+            (
+                grp_id, title_id, exp, rarity, mana_raw,
+                colors_raw, ci_raw, types_raw, subtypes_raw,
+                power, toughness, ability_ids, cmc,
+            ) = row
+            name_en = en_loc.get(title_id, f"Card #{grp_id}")
+            name_it = it_loc.get(title_id, name_en)
+            colors = tuple(
+                COLOR_MAP[c.strip()]
+                for c in (colors_raw or "").split(",")
+                if c.strip() in COLOR_MAP
+            )
+            ci = tuple(
+                COLOR_MAP[c.strip()]
+                for c in (ci_raw or "").split(",")
+                if c.strip() in COLOR_MAP
+            )
+            types = tuple(
+                type_enum[t.strip()]
+                for t in (types_raw or "").split(",")
+                if t.strip() in type_enum
+            )
+            subtypes = tuple(
+                subtype_enum[t.strip()]
+                for t in (subtypes_raw or "").split(",")
+                if t.strip() in subtype_enum
+            )
+            en_abilities: List[str] = []
+            it_abilities: List[str] = []
+            seen_en: Set[str] = set()
+            if ability_ids:
+                for part in ability_ids.split(","):
+                    if ":" in part:
+                        try:
+                            tid = int(part.split(":")[1])
+                            t_en = en_loc.get(tid, "")
+                            t_it = it_loc.get(tid, t_en)
+                            if t_en and t_en not in seen_en:
+                                seen_en.add(t_en)
+                                en_abilities.append(t_en)
+                                it_abilities.append(t_it)
+                        except ValueError:
+                            pass
+            card = CardInfo(
+                grp_id=int(grp_id),
+                name_en=name_en,
+                name_it=name_it,
+                expansion=(exp or "").upper(),
+                rarity=RARITY_MAP.get(rarity, "C"),
+                mana_cost=clean_mana(mana_raw),
+                cmc=int(cmc) if cmc is not None and cmc < 99 else 0,
+                colors=colors,
+                color_identity=ci,
+                types=types,
+                subtypes=subtypes,
+                power=str(power) if power is not None else "",
+                toughness=str(toughness) if toughness is not None else "",
+                text_en="\n".join(en_abilities),
+                text_it="\n".join(it_abilities),
+            )
+            self.cards[card.grp_id] = card
+            self.by_name[name_en.lower()] = card
+        con.close()
+
+    def get(self, grp_id: int) -> CardInfo:
+        c = self.cards.get(grp_id)
+        if c:
+            return c
+        return CardInfo(
+            grp_id=grp_id, name_en=f"Unknown #{grp_id}", name_it=f"Sconosciuta #{grp_id}",
+            expansion="???", rarity="C", mana_cost="", cmc=0, colors=(), color_identity=(),
+            types=(), subtypes=(), power="", toughness="", text_en="", text_it="",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 17Lands Client
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CardRating17L:
+    name: str
+    mtga_id: Optional[int]
+    gih_wr: Optional[float] = None
+    gih_games: int = 0
+    gp_wr: Optional[float] = None
+    gp_games: int = 0
+    iwd: Optional[float] = None
+    alsa: Optional[float] = None
+    ata: Optional[float] = None
+    play_rate: Optional[float] = None
+    seen_count: int = 0
+    pick_count: int = 0
+    game_count: int = 0
+    pool_count: int = 0
+
+    @property
+    def pick_rate(self) -> Optional[float]:
+        if self.seen_count >= 20:
+            return self.pick_count / self.seen_count
+        return None
+
+    @property
+    def play_proxy(self) -> Optional[float]:
+        if self.play_rate is not None:
+            return self.play_rate
+        if self.pool_count >= 25:
+            return min(1.0, self.game_count / max(1, self.pool_count))
+        return None
+
+
+class SeventeenLandsClient:
+    def __init__(self) -> None:
+        self.ratings_by_id: Dict[int, CardRating17L] = {}
+        self.ratings_by_name: Dict[str, CardRating17L] = {}
+        self.loaded_sets: Set[str] = set()
+        self.status_text: str = "17Lands: caricamento..."
+        self._lock = threading.Lock()
+
+    def load_set_async(self, expansion: str, callback=None) -> None:
+        exp = expansion.upper()
+        if not exp or exp in self.loaded_sets:
+            return
+        self.loaded_sets.add(exp)
+
+        def worker():
+            self._load_set(exp)
+            if callback:
+                callback()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _load_set(self, exp: str) -> None:
+        cache_path = os.path.join(DATA_DIR, f"17lands_cache_{exp}.json")
+        combined: List[Dict[str, Any]] = []
+        used_cache = False
+        if os.path.exists(cache_path):
+            if (time.time() - os.path.getmtime(cache_path)) < 7200:
+                try:
+                    with open(cache_path, "r", encoding="utf-8") as f:
+                        combined = json.load(f)
+                    used_cache = True
+                except Exception:
+                    combined = []
+
+        if not combined:
+            merged: Dict[str, Dict[str, Any]] = {}
+            for fmt in ("PremierDraft", "QuickDraft"):
+                url = f"https://www.17lands.com/card_ratings/data?expansion={exp}&format={fmt}"
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        rows = json.loads(resp.read().decode("utf-8"))
+                    for r in rows:
+                        key = str(r.get("mtga_id") or r.get("name"))
+                        if key not in merged:
+                            merged[key] = dict(r)
+                        else:
+                            cur = merged[key]
+                            if cur.get("ever_drawn_win_rate") is None and r.get("ever_drawn_win_rate") is not None:
+                                cur["ever_drawn_win_rate"] = r["ever_drawn_win_rate"]
+                                cur["ever_drawn_game_count"] = r.get("ever_drawn_game_count")
+                                cur["drawn_improvement_win_rate"] = r.get("drawn_improvement_win_rate")
+                            if cur.get("win_rate") is None and r.get("win_rate") is not None:
+                                cur["win_rate"] = r["win_rate"]
+                            if cur.get("play_rate") is None and r.get("play_rate") is not None:
+                                cur["play_rate"] = r["play_rate"]
+                            if cur.get("avg_seen") is None and r.get("avg_seen") is not None:
+                                cur["avg_seen"] = r["avg_seen"]
+                            if cur.get("avg_pick") is None and r.get("avg_pick") is not None:
+                                cur["avg_pick"] = r["avg_pick"]
+                            cur["seen_count"] = (cur.get("seen_count") or 0) + (r.get("seen_count") or 0)
+                            cur["pick_count"] = (cur.get("pick_count") or 0) + (r.get("pick_count") or 0)
+                            cur["game_count"] = (cur.get("game_count") or 0) + (r.get("game_count") or 0)
+                            cur["pool_count"] = (cur.get("pool_count") or 0) + (r.get("pool_count") or 0)
+                except Exception:
+                    pass
+            combined = list(merged.values())
+            if combined:
+                try:
+                    with open(cache_path, "w", encoding="utf-8") as f:
+                        json.dump(combined, f)
+                except Exception:
+                    pass
+
+        with self._lock:
+            rated_cnt = 0
+            for r in combined:
+                mid = r.get("mtga_id")
+                name = r.get("name", "")
+                cr = CardRating17L(
+                    name=name,
+                    mtga_id=int(mid) if mid is not None else None,
+                    gih_wr=r.get("ever_drawn_win_rate"),
+                    gih_games=int(r.get("ever_drawn_game_count") or 0),
+                    gp_wr=r.get("win_rate"),
+                    gp_games=int(r.get("game_count") or 0),
+                    iwd=r.get("drawn_improvement_win_rate"),
+                    alsa=r.get("avg_seen"),
+                    ata=r.get("avg_pick"),
+                    play_rate=r.get("play_rate"),
+                    seen_count=int(r.get("seen_count") or 0),
+                    pick_count=int(r.get("pick_count") or 0),
+                    game_count=int(r.get("game_count") or 0),
+                    pool_count=int(r.get("pool_count") or 0),
+                )
+                if cr.gih_wr is not None:
+                    rated_cnt += 1
+                if cr.mtga_id is not None:
+                    self.ratings_by_id[cr.mtga_id] = cr
+                if name:
+                    self.ratings_by_name[name.lower()] = cr
+            src = "cache" if used_cache else "live"
+            self.status_text = f"17Lands {exp} ({src}): {len(combined)} carte ({rated_cnt} GIH WR)"
+
+    def lookup(self, card: CardInfo) -> Optional[CardRating17L]:
+        with self._lock:
+            r = self.ratings_by_id.get(card.grp_id)
+            if r:
+                return r
+            return self.ratings_by_name.get(card.name_en.lower())
+
+
+# ---------------------------------------------------------------------------
+# Whole-Deck Strategic Draft Engine & Auto-Deckbuilder
+# ---------------------------------------------------------------------------
+
+def score_to_grade(score: float) -> str:
+    if score >= 92:
+        return "A+"
+    if score >= 86:
+        return "A"
+    if score >= 81:
+        return "A-"
+    if score >= 76:
+        return "B+"
+    if score >= 70:
+        return "B"
+    if score >= 65:
+        return "B-"
+    if score >= 60:
+        return "C+"
+    if score >= 54:
+        return "C"
+    if score >= 48:
+        return "C-"
+    if score >= 41:
+        return "D+"
+    if score >= 33:
+        return "D"
+    return "F"
+
+
+@dataclass
+class ScoredPick:
+    card: CardInfo
+    rating: Optional[CardRating17L]
+    total_score: float
+    base_score: float
+    color_bonus: float
+    curve_bonus: float
+    synergy_bonus: float
+    grade: str
+    source_tag: str
+    reasons: List[str]
+    role_badge: str = ""
+
+
+class DraftScorer:
+    def __init__(self, db: CardDatabase, stats: SeventeenLandsClient) -> None:
+        self.db = db
+        self.stats = stats
+
+    def is_removal(self, card: CardInfo) -> bool:
+        if card.is_land:
+            return False
+        t = card.text_en.lower()
+        return any(
+            k in t
+            for k in (
+                "destroy target",
+                "exile target",
+                "deals ",
+                "gets -",
+                "fight",
+                "can't attack or block",
+                "return target creature",
+                "tap target creature",
+                "put a stun counter",
+            )
+        )
+
+    def is_fixing(self, card: CardInfo) -> bool:
+        t = card.text_en.lower()
+        if card.is_land:
+            return len(card.color_identity) >= 2 or "any color" in t or "search your library for a basic land" in t
+        return (
+            "add one mana of any color" in t
+            or "create a treasure" in t
+            or "search your library for a basic land" in t
+        )
+
+    def _heuristic_base(self, card: CardInfo) -> float:
+        t = card.text_en.lower()
+        score = {"M": 72.0, "R": 68.0, "U": 58.0, "C": 51.0, "L": 44.0}.get(card.rarity, 50.0)
+        if "destroy target" in t or "exile target" in t:
+            score += 9.0
+        elif "deals " in t and ("target creature" in t or "any target" in t):
+            score += 7.0
+        elif "gets -" in t and ("-2/-2" in t or "-3/-3" in t or "-4/-4" in t or "-x/-x" in t):
+            score += 7.0
+        if "draw two" in t or "draw three" in t or "draw a card" in t:
+            score += 5.5
+        if "create " in t and "token" in t:
+            score += 4.5
+        if "destroy all" in t or "exile all" in t:
+            score += 8.0
+        for kw, val in (
+            ("flying", 3.5), ("deathtouch", 3.5), ("lifelink", 2.5), ("menace", 2.5),
+            ("first strike", 2.5), ("double strike", 4.5), ("trample", 2.0), ("haste", 2.0),
+            ("vigilance", 1.5), ("flash", 2.0), ("ward", 2.5), ("indestructible", 5.0),
+        ):
+            if kw in t:
+                score += val
+        if card.is_creature:
+            try:
+                p, th = int(card.power), int(card.toughness)
+                if card.cmc <= 2 and (p + th) >= 4:
+                    score += 4.0
+                elif card.cmc == 3 and (p + th) >= 6:
+                    score += 3.0
+                elif card.cmc >= 6:
+                    score -= 4.0
+            except ValueError:
+                pass
+        elif card.is_land and self.is_fixing(card):
+            score += 9.0
+        if len(card.colors) >= 2:
+            score -= 2.5 * (len(card.colors) - 1)
+        return max(20.0, min(92.0, score))
+
+    def base_score(self, card: CardInfo, rating: Optional[CardRating17L], omni: bool) -> Tuple[float, str, List[str]]:
+        if omni:
+            return self._omniscience_score(card)
+        reasons: List[str] = []
+        heur = self._heuristic_base(card)
+
+        if not rating:
+            reasons.append(f"Stima ({card.rarity})")
+            return heur, "EST", reasons
+
+        signals: List[Tuple[float, float]] = []
+        has_wr = False
+
+        if rating.gih_wr is not None:
+            n = max(200, rating.gih_games or 500)
+            shrunk_gih = (rating.gih_wr * n + 0.54 * 450.0) / (n + 450.0)
+            gih_score = 52.0 + (shrunk_gih - 0.50) * 325.0
+            if rating.iwd is not None:
+                gih_score += max(-4.0, min(5.0, rating.iwd * 40.0))
+            signals.append((max(18.0, min(96.0, gih_score)), 0.52))
+            reasons.append(f"GIH {rating.gih_wr*100:.1f}%")
+            has_wr = True
+        elif rating.gp_wr is not None:
+            n = max(200, rating.gp_games or 400)
+            shrunk_gp = (rating.gp_wr * n + 0.535 * 500.0) / (n + 500.0)
+            gp_score = 52.0 + (shrunk_gp - 0.50) * 310.0
+            signals.append((max(18.0, min(93.0, gp_score)), 0.42))
+            reasons.append(f"WR {rating.gp_wr*100:.1f}%")
+            has_wr = True
+
+        pr = rating.pick_rate
+        if pr is not None:
+            if pr >= 0.70:
+                pr_score = 88.0 + min(0.25, pr - 0.70) * 44.0
+            elif pr >= 0.40:
+                pr_score = 73.0 + (pr - 0.40) * 50.0
+            elif pr >= 0.18:
+                pr_score = 58.0 + (pr - 0.18) * 68.0
+            else:
+                pr_score = 34.0 + pr * 133.0
+            pr_w = 0.58 if (not has_wr and pr >= 0.50) else (0.40 if not has_wr else 0.24)
+            signals.append((max(20.0, min(99.0, pr_score)), pr_w))
+            if not has_wr or pr >= 0.35:
+                reasons.append(f"Pick {pr*100:.0f}%")
+
+        if rating.ata is not None:
+            ata_score = 97.0 - rating.ata * 6.0
+            signals.append((max(22.0, min(96.0, ata_score)), 0.18))
+        if rating.alsa is not None:
+            alsa_score = 93.0 - rating.alsa * 6.4
+            signals.append((max(20.0, min(92.0, alsa_score)), 0.18))
+            reasons.append(f"ALSA {rating.alsa:.1f}")
+
+        pp = rating.play_proxy
+        if pp is not None:
+            heur += max(-10.0, min(7.0, (pp - 0.72) * 28.0))
+
+        w_sum = sum(w for _, w in signals)
+        h_w = 0.14 if has_wr else (0.18 if (pr is not None and pr >= 0.55) else 0.28)
+        s = (sum(v * w for v, w in signals) + heur * h_w) / (w_sum + h_w)
+        s = max(16.0, min(99.0, s))
+        tag = "17L" if has_wr else ("17L~" if signals else "EST")
+        return s, tag, reasons[:3]
+
+    def _omniscience_score(self, card: CardInfo) -> Tuple[float, str, List[str]]:
+        t = card.text_en.lower()
+        reasons = ["OMNI"]
+        if card.is_land:
+            return 5.0, "OMNI", ["OMNI: mai terre!"]
+        score = 45.0
+        if "draw three" in t or "draw four" in t or "draw cards equal" in t:
+            score += 42.0
+            reasons.append("Pesca massiccia!")
+        elif "draw two" in t:
+            score += 34.0
+            reasons.append("Pesca 2!")
+        elif "draw a card" in t or "draw x" in t:
+            score += 22.0
+            reasons.append("Cantrip/Pesca")
+        if "return " in t and "graveyard to your hand" in t:
+            score += 14.0
+            reasons.append("Ricorsione")
+        if "counter target" in t:
+            score += 20.0
+            reasons.append("Counter gratis")
+        if "discard" in t and ("opponent" in t or "target player" in t):
+            score += 14.0
+            reasons.append("Scarta-mano")
+        if "destroy target" in t or "exile target" in t:
+            score += 12.0
+            reasons.append("Rimozione gratis")
+        if "create " in t and "token" in t:
+            score += 8.0
+        if "haste" in t or "flying" in t or "flash" in t:
+            score += 6.0
+        if card.cmc >= 6:
+            score += 18.0
+            reasons.append(f"Bomba CMC {card.cmc}")
+        elif card.cmc >= 4:
+            score += 9.0
+        elif card.cmc <= 1 and "draw" not in t and "counter" not in t:
+            score -= 10.0
+        if ":" in card.text_en:
+            score += 6.0
+            reasons.append("Abilità WUBRG")
+        if card.rarity in ("R", "M"):
+            score += 6.0
+        return max(10.0, min(99.0, score)), "OMNI", reasons
+
+    def analyze_pool(
+        self,
+        picked_ids: List[int],
+        locked_colors: Optional[List[str]] = None,
+        pack_num: int = 1,
+        pick_num: int = 1,
+    ) -> Dict[str, Any]:
+        cards = [self.db.get(g) for g in picked_ids]
+        color_weights = {c: 0.0 for c in "WUBRG"}
+        color_counts = {c: 0 for c in "WUBRG"}
+
+        card_bases: List[Tuple[CardInfo, float]] = []
+        for card in cards:
+            r = self.stats.lookup(card)
+            b, _, _ = self.base_score(card, r, omni=False)
+            card_bases.append((card, b))
+            if card.is_land:
+                continue
+            w = max(0.35, (b - 38.0) / 22.0)
+            if len(card.colors) == 1:
+                color_weights[card.colors[0]] += w
+                color_counts[card.colors[0]] += 1
+            elif len(card.colors) >= 2:
+                for col in card.colors:
+                    color_weights[col] += w * 0.7
+                    color_counts[col] += 1
+
+        ranked_colors = sorted(color_weights.items(), key=lambda kv: kv[1], reverse=True)
+        if locked_colors:
+            top_colors = list(locked_colors[:2])
+            strategy_locked = True
+        else:
+            strategy_locked = False
+            top_colors = [c for c, w in ranked_colors[:2] if w >= 1.1]
+            if len(top_colors) == 2 and ranked_colors[1][1] < 1.8 and len(cards) <= 5:
+                top_colors = [ranked_colors[0][0]]
+
+        arch_name = ""
+        arch_keywords: List[str] = []
+        target_creatures = 15
+        target_2drops = 6
+        is_aggro = False
+        if len(top_colors) == 2:
+            pair = (top_colors[0], top_colors[1])
+            rev = (top_colors[1], top_colors[0])
+            info = TRK_ARCHETYPES.get(pair) or TRK_ARCHETYPES.get(rev)
+            if info:
+                arch_name, arch_keywords, target_creatures, target_2drops, is_aggro = info
+
+        curve = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+        creatures = 0
+        noncreatures = 0
+        removal = 0
+        fixing = 0
+        playables = 0
+        artifacts = 0
+        off_color_bombs: List[CardInfo] = []
+
+        for card, b in card_bases:
+            if self.is_fixing(card):
+                fixing += 1
+            on_col = (not top_colors) or (not card.colors) or all(c in top_colors for c in card.colors)
+            if not on_col:
+                if b >= 76 and not card.is_land:
+                    off_color_bombs.append(card)
+                continue
+            if card.is_land:
+                continue
+            if b >= 45:
+                playables += 1
+            if card.is_creature:
+                creatures += 1
+            else:
+                noncreatures += 1
+            if card.is_artifact:
+                artifacts += 1
+            if self.is_removal(card):
+                removal += 1
+            bucket = min(5, max(1, card.cmc))
+            curve[bucket] += 1
+
+        n = len(cards)
+        if strategy_locked:
+            phase_label = f"BLOCCATO {'/'.join(top_colors)}"
+        elif n <= 3:
+            phase_label = "FASE 1 · Resta Aperto (prendi potere)"
+        elif pack_num == 1 and n <= 9:
+            phase_label = "FASE 2 · Cerca la Corsia Aperta"
+        elif pack_num <= 2:
+            phase_label = "FASE 3 · Costruisci Archetipo"
+        else:
+            phase_label = "FASE 4 · Chiudi Buchi del Mazzo"
+
+        needs: List[str] = []
+        if n >= 5:
+            if curve[2] < target_2drops and (pack_num >= 2 or n >= 8):
+                needs.append(f"2-drop ({curve[2]}/{target_2drops})")
+            if creatures < min(target_creatures, max(6, int(playables * 0.65))) and n >= 7:
+                needs.append(f"creature ({creatures}/{target_creatures})")
+            if removal < 3 and n >= 7:
+                needs.append(f"rimozioni ({removal}/4)")
+            if curve[5] >= 4:
+                needs.append("stop drop 5+!")
+            if off_color_bombs and fixing < 2:
+                needs.append(f"fixing per splash ({off_color_bombs[0].name_en})")
+            if playables >= 22:
+                needs.append("23 giocabili pronte: punta a bombe/fixing!")
+
+        return {
+            "count": n,
+            "playables": playables,
+            "color_weights": color_weights,
+            "color_counts": color_counts,
+            "top_colors": top_colors,
+            "strategy_locked": strategy_locked,
+            "archetype": arch_name,
+            "arch_keywords": arch_keywords,
+            "target_creatures": target_creatures,
+            "target_2drops": target_2drops,
+            "is_aggro": is_aggro,
+            "curve": curve,
+            "creatures": creatures,
+            "noncreatures": noncreatures,
+            "removal": removal,
+            "fixing": fixing,
+            "artifacts": artifacts,
+            "phase_label": phase_label,
+            "needs": needs,
+            "off_color_bombs": [c.name_en for c in off_color_bombs[:2]],
+        }
+
+    def score_pack(
+        self,
+        pack_ids: List[int],
+        picked_ids: List[int],
+        pack_num: int,
+        pick_num: int,
+        omni: bool = False,
+        locked_colors: Optional[List[str]] = None,
+    ) -> Tuple[List[ScoredPick], Dict[str, Any]]:
+        pool = self.analyze_pool(picked_ids, locked_colors=locked_colors, pack_num=pack_num, pick_num=pick_num)
+        n_picked = len(picked_ids)
+        top_colors: List[str] = pool["top_colors"]
+        arch_keywords: List[str] = pool["arch_keywords"]
+        locked = pool["strategy_locked"]
+
+        if omni:
+            commit = 0.0
+        elif locked:
+            commit = 1.0
+        elif n_picked <= 2:
+            commit = 0.12 if n_picked >= 1 else 0.0
+        elif pack_num == 1:
+            commit = min(0.75, 0.20 + (n_picked - 2) * 0.075)
+        elif pack_num == 2:
+            commit = 0.92
+        else:
+            commit = 1.10
+
+        late_need_mult = 1.5 if pack_num >= 3 else (1.15 if pack_num == 2 else 0.75)
+
+        results: List[ScoredPick] = []
+        for gid in pack_ids:
+            card = self.db.get(gid)
+            rating = self.stats.lookup(card)
+            base, src_tag, reasons = self.base_score(card, rating, omni=omni)
+            color_bonus = 0.0
+            curve_bonus = 0.0
+            synergy_bonus = 0.0
+            role_badge = ""
+
+            if not omni and commit > 0 and top_colors:
+                pips = card.pip_counts()
+                off_cols = [c for c in card.colors if c not in top_colors]
+                off_pips = sum(pips[c] for c in off_cols)
+
+                if not card.colors:
+                    if card.is_land and self.is_fixing(card):
+                        matches = sum(1 for c in card.color_identity if c in top_colors)
+                        if matches >= 2:
+                            color_bonus = 11.0 * commit
+                            reasons.append("Dual perfetta!")
+                            role_badge = "FIX"
+                        elif matches == 1 and (pool["off_color_bombs"] or pool["playables"] >= 16):
+                            color_bonus = 6.5 * commit
+                            reasons.append("Fixing splash")
+                            role_badge = "FIX"
+                        else:
+                            color_bonus = -4.0 * commit
+                    else:
+                        color_bonus = 5.5 * commit
+                        reasons.append("Incolore OK")
+                elif not off_cols:
+                    if len(card.colors) == 2 and len(top_colors) == 2:
+                        color_bonus = 13.5 * commit
+                        reasons.append(f"Gold {''.join(top_colors)}!")
+                    else:
+                        color_bonus = (11.5 if len(top_colors) == 2 else 7.0) * commit
+                        reasons.append(f"In colore ({''.join(top_colors)})")
+                elif len(top_colors) == 1 and pack_num == 1 and not locked:
+                    color_bonus = 1.5 if base >= 68 else -3.0 * commit
+                    if base >= 72:
+                        reasons.append(f"2° colore? ({card.color_str})")
+                elif off_pips == 1 and base >= 74 and (pool["fixing"] >= 1 or pack_num <= 2):
+                    color_bonus = -3.5 if pool["fixing"] >= 2 else -7.0
+                    reasons.append("✨ Splash bomba!")
+                    role_badge = "SPLASH"
+                else:
+                    pen = -17.0 * commit
+                    if pack_num == 1 and n_picked <= 5 and base >= 78 and not locked:
+                        pen *= 0.35
+                        reasons.append("Pivot bomba?")
+                    else:
+                        reasons.append("Fuori colore")
+                    color_bonus = pen
+
+                if color_bonus >= -1.0 and not card.is_land and (n_picked >= 4 or locked):
+                    c_cnt = pool["curve"]
+                    if card.is_creature and card.cmc == 2:
+                        deficit = pool["target_2drops"] - c_cnt[2]
+                        if deficit > 0:
+                            curve_bonus += min(8.0, (2.2 + deficit * 1.0) * late_need_mult)
+                            reasons.append(f"Buco 2-drop ({c_cnt[2]}/{pool['target_2drops']})")
+                            role_badge = role_badge or "2-DROP"
+                    elif card.is_creature and card.cmc == 1 and pool["is_aggro"] and c_cnt[1] < 3:
+                        curve_bonus += 3.5 * late_need_mult
+                        reasons.append("Aggro 1-drop")
+                    elif card.is_creature and card.cmc == 3 and c_cnt[3] < 4:
+                        curve_bonus += 3.0 * late_need_mult
+                        reasons.append("Curva 3-drop")
+                    elif card.cmc == 4 and c_cnt[4] >= 5:
+                        curve_bonus -= 3.0 * late_need_mult
+                    elif card.cmc >= 5:
+                        if c_cnt[5] >= 4:
+                            curve_bonus -= 7.5 * late_need_mult
+                            reasons.append("Troppi 5+ drop!")
+                        elif c_cnt[5] == 0 and pack_num >= 2 and base >= 64:
+                            curve_bonus += 2.5
+                            reasons.append("Chiusura curva")
+
+                    if card.is_creature:
+                        crea_gap = pool["target_creatures"] - pool["creatures"]
+                        if crea_gap >= 5 and n_picked >= 10:
+                            curve_bonus += 4.5 * late_need_mult
+                            if "Buco" not in " ".join(reasons):
+                                reasons.append(f"Serve creatura ({pool['creatures']}/{pool['target_creatures']})")
+                    else:
+                        if pack_num >= 2 and pool["creatures"] < 9 and not self.is_removal(card):
+                            curve_bonus -= 4.5
+
+                    if self.is_removal(card):
+                        if pool["removal"] < 4:
+                            curve_bonus += 5.5 * late_need_mult
+                            reasons.append(f"Rimozione ({pool['removal']}/4)")
+                            role_badge = "REM"
+                        else:
+                            curve_bonus += 1.5
+
+                    if self.is_fixing(card) and pool["off_color_bombs"] and pool["fixing"] < 2:
+                        curve_bonus += 5.0
+                        reasons.append("Fixing per bomba")
+                        role_badge = "FIX"
+
+                if arch_keywords and color_bonus >= -1.0:
+                    blob = (
+                        card.name_en + " " + " ".join(card.types) + " "
+                        + " ".join(card.subtypes) + " " + card.text_en
+                    ).lower()
+                    hits = sum(1 for kw in arch_keywords if kw in blob)
+                    if hits >= 2:
+                        synergy_bonus += 6.0
+                        reasons.append(f"🔥 Sinergia {pool['archetype'].split('/')[0].strip()}")
+                    elif hits == 1:
+                        synergy_bonus += 2.8
+                        reasons.append("Sinergia archetipo")
+                    if pool["artifacts"] >= 4 and ("artifact" in blob or card.is_artifact) and set(top_colors) in ({"W", "B"}, {"W", "U"}):
+                        synergy_bonus += 2.5
+
+            total = max(5.0, min(100.0, base + color_bonus + curve_bonus + synergy_bonus))
+            results.append(
+                ScoredPick(
+                    card=card,
+                    rating=rating,
+                    total_score=total,
+                    base_score=base,
+                    color_bonus=color_bonus,
+                    curve_bonus=curve_bonus,
+                    synergy_bonus=synergy_bonus,
+                    grade=score_to_grade(total),
+                    source_tag=src_tag,
+                    reasons=reasons[:3],
+                    role_badge=role_badge,
+                )
+            )
+
+        results.sort(key=lambda sp: sp.total_score, reverse=True)
+        return results, pool
+
+    def build_40_card_deck(
+        self,
+        picked_ids: List[int],
+        locked_colors: Optional[List[str]] = None,
+        omni: bool = False,
+    ) -> Dict[str, Any]:
+        pool = self.analyze_pool(picked_ids, locked_colors=locked_colors, pack_num=3, pick_num=14)
+        top_colors = pool["top_colors"] or ["W", "B"]
+        cards = [self.db.get(g) for g in picked_ids]
+
+        scored_pool: List[Tuple[CardInfo, float, bool]] = []
+        for c in cards:
+            r = self.stats.lookup(c)
+            b, _, _ = self.base_score(c, r, omni=omni)
+            if omni:
+                in_deck_ok = not c.is_land
+                adj = b
+            else:
+                off = [col for col in c.colors if col not in top_colors]
+                if c.is_land:
+                    in_deck_ok = self.is_fixing(c) and any(col in top_colors for col in c.color_identity)
+                    adj = b + (15 if in_deck_ok else -40)
+                elif not off:
+                    in_deck_ok = True
+                    adj = b + (4.0 if c.is_creature and c.cmc == 2 else 0.0) + (5.0 if self.is_removal(c) else 0.0)
+                elif len(off) == 1 and c.pip_counts()[off[0]] == 1 and b >= 76 and pool["fixing"] >= 1:
+                    in_deck_ok = True
+                    adj = b - 6.0
+                else:
+                    in_deck_ok = False
+                    adj = b - 35.0
+            scored_pool.append((c, adj, in_deck_ok))
+
+        scored_pool.sort(key=lambda x: x[1], reverse=True)
+        if omni:
+            main = [c for c, _, ok in scored_pool if ok][:40]
+            side = [c for c, _, ok in scored_pool if not ok] + [c for c, _, ok in scored_pool if ok][40:]
+            return {"main": main, "side": side, "basics": {}, "top_colors": top_colors, "archetype": "Omniscience (0 terre!)"}
+
+        nonbasic_lands = [c for c, _, ok in scored_pool if ok and c.is_land][:3]
+        spells_ok = [c for c, _, ok in scored_pool if ok and not c.is_land]
+        target_spells = 23
+        main_spells = spells_ok[:target_spells]
+        if len(main_spells) < target_spells:
+            rest = [c for c, _, ok in scored_pool if not ok and not c.is_land]
+            main_spells.extend(rest[: target_spells - len(main_spells)])
+
+        main_set_ids = [id(c) for c in main_spells] + [id(c) for c in nonbasic_lands]
+        side = [c for c, _, _ in scored_pool if id(c) not in main_set_ids]
+
+        total_lands = max(0, 40 - len(main_spells))
+        basics_needed = max(0, total_lands - len(nonbasic_lands))
+        pip_totals = {col: 0 for col in "WUBRG"}
+        for c in main_spells:
+            for col, cnt in c.pip_counts().items():
+                pip_totals[col] += cnt
+
+        used_colors = [col for col, cnt in pip_totals.items() if cnt > 0]
+        if not used_colors:
+            used_colors = top_colors[:2]
+        total_pips = sum(pip_totals[col] for col in used_colors) or 1
+        basics: Dict[str, int] = {}
+        assigned = 0
+        for i, col in enumerate(sorted(used_colors, key=lambda x: pip_totals[x], reverse=True)):
+            if i == len(used_colors) - 1:
+                cnt = max(0, basics_needed - assigned)
+            else:
+                cnt = max(1, round(basics_needed * pip_totals[col] / total_pips))
+                cnt = min(cnt, basics_needed - assigned)
+            if cnt > 0:
+                basics[col] = cnt
+                assigned += cnt
+
+        return {
+            "main": main_spells + nonbasic_lands,
+            "side": side,
+            "basics": basics,
+            "top_colors": top_colors,
+            "archetype": pool["archetype"],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Incremental MTGA Player.log Parser (Draft + Match)
+# ---------------------------------------------------------------------------
+
+def _to_int_list(val: Any) -> List[int]:
+    if not val:
+        return []
+    if isinstance(val, list):
+        out = []
+        for x in val:
+            try:
+                out.append(int(x))
+            except (ValueError, TypeError):
+                pass
+        return out
+    if isinstance(val, str):
+        return [int(x) for x in re.findall(r"\d+", val)]
+    return []
+
+
+def _extract_json_objects(line: str) -> List[Dict[str, Any]]:
+    objs: List[Dict[str, Any]] = []
+    start = line.find("{")
+    if start < 0:
+        return objs
+    dec = json.JSONDecoder()
+    pos = start
+    n = len(line)
+    while pos < n:
+        idx = line.find("{", pos)
+        if idx < 0:
+            break
+        try:
+            obj, end = dec.raw_decode(line, idx)
+            if isinstance(obj, dict):
+                objs.append(obj)
+            pos = end
+        except Exception:
+            pos = idx + 1
+    return objs
+
+
+def _unwrap_payloads(obj: Dict[str, Any], max_depth: int = 5) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    stack: List[Tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            continue
+        if isinstance(cur, dict):
+            out.append(cur)
+            for k, v in cur.items():
+                if k == "greToClientEvent":
+                    continue
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+                elif isinstance(v, str) and len(v) > 2:
+                    s = v.strip()
+                    if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+                        try:
+                            parsed = json.loads(s)
+                            stack.append((parsed, depth + 1))
+                        except Exception:
+                            pass
+        elif isinstance(cur, list):
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+    return out
+
+
+class LogWatcher:
+    def __init__(self, log_path: str) -> None:
+        self.log_path = log_path
+        self.offset = 0
+        self.detailed_logs: Optional[bool] = None
+        self.active_mode: str = "IDLE"
+        self.last_event_name: str = ""
+        self.version: int = 0
+
+        self.is_test_mode: bool = False
+        self.draft_event: str = ""
+        self.draft_pack_num: int = 0
+        self.draft_pick_num: int = 0
+        self.draft_pack: List[int] = []
+        self.draft_picked: List[int] = []
+        self.is_omni_event: bool = False
+        self._draft_id: str = ""
+        self._last_draft_sig: Tuple = ()
+        self._draft_completed: bool = False
+        self._expect_draft_json_next: bool = False
+
+        self.match_event: str = ""
+        self.my_seat: Optional[int] = None
+        self.players: Dict[int, str] = {}
+        self.turn_info: Dict[str, Any] = {}
+        self.player_life: Dict[int, int] = {}
+        self.zones: Dict[int, Dict[str, Any]] = {}
+        self.objects: Dict[int, Dict[str, Any]] = {}
+        self.opp_seen_grpids: Dict[int, int] = {}
+        self.my_seen_instances: Set[int] = set()
+
+    def clear_test(self) -> None:
+        if self.is_test_mode:
+            self.is_test_mode = False
+            self.draft_event = ""
+            self.draft_pack = []
+            self.draft_picked = []
+            self.draft_pack_num = 0
+            self.draft_pick_num = 0
+
+    def poll(self) -> bool:
+        if not os.path.exists(self.log_path):
+            return False
+        try:
+            size = os.path.getsize(self.log_path)
+        except OSError:
+            return False
+        if size < self.offset:
+            self.offset = 0
+        if size == self.offset:
+            return False
+
+        changed = False
+        try:
+            with open(self.log_path, "r", encoding="utf-8", errors="ignore") as f:
+                f.seek(self.offset)
+                chunk = f.read()
+                self.offset = f.tell()
+        except OSError:
+            return False
+
+        for line in chunk.splitlines():
+            if self._process_line(line):
+                changed = True
+        if changed:
+            self.version += 1
+        return changed
+
+    def _process_line(self, line: str) -> bool:
+        if "DETAILED LOGS: DISABLED" in line:
+            self.detailed_logs = False
+            return True
+        if "DETAILED LOGS: ENABLED" in line:
+            self.detailed_logs = True
+            return True
+
+        if any(h in line for h in ("BotDraft", "PlayerDraft", "DraftStatus", "DraftPick", "Draft.Notify", "EventJoin", "EventGetCourses")):
+            self._expect_draft_json_next = True
+
+        interesting = (
+            self._expect_draft_json_next
+            or "Draft" in line or "draft" in line
+            or "PackCards" in line or "packCards" in line
+            or "DraftPack" in line or "PickedCards" in line
+            or "CardsInPack" in line or "PackNumber" in line
+            or "SelfPack" in line or "GrpIds" in line or "CardIds" in line
+            or "greToClientEvent" in line
+            or "matchGameRoomStateChangedEvent" in line
+            or "SceneChange" in line
+        )
+        if not interesting:
+            return False
+        if "{" in line:
+            self._expect_draft_json_next = False
+
+        changed = False
+        if "Client.SceneChange" in line:
+            for obj in _extract_json_objects(line):
+                ctx = str(obj.get("context", ""))
+                if ctx and ("Draft" in ctx or "TRK" in ctx):
+                    self.last_event_name = ctx
+                    if "Emblem" in ctx or "Omniscience" in ctx:
+                        self.is_omni_event = True
+                    elif "Draft" in ctx:
+                        self.is_omni_event = False
+                if obj.get("toSceneName") == "Draft":
+                    self.clear_test()
+                    self.active_mode = "DRAFT"
+                    changed = True
+
+        for root in _extract_json_objects(line):
+            for obj in _unwrap_payloads(root):
+                if self._handle_draft_obj(obj):
+                    changed = True
+                if self._handle_match_obj(obj):
+                    changed = True
+        return changed
+
+    def _handle_draft_obj(self, obj: Dict[str, Any]) -> bool:
+        changed = False
+
+        if "DraftPack" in obj or "PickedCards" in obj or "draftPack" in obj or "DraftStatus" in obj:
+            status = str(obj.get("DraftStatus", ""))
+            pack = _to_int_list(obj.get("DraftPack") or obj.get("draftPack"))
+            picked_key = "PickedCards" if "PickedCards" in obj else ("pickedCards" if "pickedCards" in obj else None)
+            picked = _to_int_list(obj.get(picked_key)) if picked_key else None
+            ev = obj.get("EventName") or obj.get("InternalEventName") or self.draft_event or self.last_event_name
+            pnum = int(obj.get("PackNumber", obj.get("packNumber", 0))) + 1
+            knum = int(obj.get("PickNumber", obj.get("pickNumber", 0))) + 1
+            if status == "Completed" and picked:
+                self.is_test_mode = False
+                self.draft_picked = picked
+                self.draft_pack = []
+                self._draft_completed = True
+                self.active_mode = "DRAFT"
+                return True
+            if pack or (picked is not None and len(picked) > 0):
+                self.is_test_mode = False
+                self._draft_completed = False
+                if ev and not str(ev).startswith("TEST_"):
+                    self.draft_event = str(ev)
+                    self.is_omni_event = ("Emblem" in self.draft_event) or ("Omniscience" in self.draft_event)
+                if pack:
+                    self.draft_pack = pack
+                if picked is not None:
+                    self.draft_picked = picked
+                self.draft_pack_num = pnum
+                self.draft_pick_num = knum
+                self.active_mode = "DRAFT"
+                changed = True
+
+        if "CardIds" in obj and ("PackNumber" in obj or "EventName" in obj) and "DraftPack" not in obj:
+            cids = _to_int_list(obj.get("CardIds"))
+            sig = ("botpick", obj.get("EventName"), obj.get("PackNumber"), obj.get("PickNumber"), tuple(cids))
+            if cids and sig != self._last_draft_sig:
+                self._last_draft_sig = sig
+                if len(self.draft_picked) < (int(obj.get("PackNumber", 0)) * 14 + int(obj.get("PickNumber", 0)) + len(cids)):
+                    self.draft_picked.extend(cids)
+                    changed = True
+
+        pack_cards_raw = obj.get("PackCards") or obj.get("packCards")
+        if pack_cards_raw and ("SelfPack" in obj or "selfPack" in obj or "DraftId" in obj or "draftId" in obj):
+            did = str(obj.get("DraftId") or obj.get("draftId") or "")
+            if did and did != self._draft_id:
+                self._draft_id = did
+                self.draft_picked = []
+            pack = _to_int_list(pack_cards_raw)
+            pnum = int(obj.get("SelfPack", obj.get("selfPack", 1)))
+            knum = int(obj.get("SelfPick", obj.get("selfPick", 1)))
+            if pack:
+                self.is_test_mode = False
+                self._draft_completed = False
+                self.draft_pack = pack
+                self.draft_pack_num = pnum
+                self.draft_pick_num = knum
+                if (not self.draft_event or self.draft_event.startswith("TEST_")) and self.last_event_name:
+                    self.draft_event = self.last_event_name
+                self.is_omni_event = ("Emblem" in self.draft_event) or ("Omniscience" in self.draft_event)
+                self.active_mode = "DRAFT"
+                changed = True
+
+        if ("GrpIds" in obj or "GrpId" in obj or "grpIds" in obj) and (
+            "DraftId" in obj or "draftId" in obj or "Pack" in obj or "Pick" in obj
+        ) and not pack_cards_raw:
+            gids = (
+                _to_int_list(obj.get("GrpIds") or obj.get("grpIds"))
+                or _to_int_list([obj.get("GrpId")] if obj.get("GrpId") else [])
+            )
+            sig = (obj.get("DraftId") or obj.get("draftId"), obj.get("Pack"), obj.get("Pick"), tuple(gids))
+            if gids and sig != self._last_draft_sig:
+                self.is_test_mode = False
+                self._last_draft_sig = sig
+                self.draft_picked.extend(gids)
+                changed = True
+
+        if "CardsInPack" in obj and not pack_cards_raw and "DraftPack" not in obj:
+            pack = _to_int_list(obj.get("CardsInPack"))
+            if pack:
+                self.is_test_mode = False
+                self._draft_completed = False
+                self.draft_pack = pack
+                if "PackNumber" in obj:
+                    self.draft_pack_num = int(obj["PackNumber"]) + 1
+                if "PickNumber" in obj:
+                    self.draft_pick_num = int(obj["PickNumber"]) + 1
+                if "PickedCards" in obj:
+                    self.draft_picked = _to_int_list(obj["PickedCards"])
+                self.active_mode = "DRAFT"
+                changed = True
+
+        return changed
+
+    def _handle_match_obj(self, obj: Dict[str, Any]) -> bool:
+        changed = False
+        if "matchGameRoomStateChangedEvent" in obj:
+            info = obj["matchGameRoomStateChangedEvent"].get("gameRoomInfo", {})
+            cfg = info.get("gameRoomConfig", {})
+            for p in cfg.get("reservedPlayers", []):
+                sid = p.get("systemSeatId")
+                if sid:
+                    self.players[int(sid)] = p.get("playerName", f"Seat {sid}")
+                if p.get("eventId"):
+                    self.match_event = p["eventId"]
+            state_type = info.get("stateType", "")
+            if "Playing" in state_type:
+                self.opp_seen_grpids.clear()
+                self.my_seen_instances.clear()
+                self.active_mode = "MATCH"
+                changed = True
+
+        if "greToClientEvent" in obj:
+            self.detailed_logs = True
+            for msg in obj["greToClientEvent"].get("greToClientMessages", []):
+                mtype = msg.get("type", "")
+                if msg.get("systemSeatIds"):
+                    self.my_seat = int(msg["systemSeatIds"][0])
+                if mtype == "GREMessageType_GameStateMessage":
+                    gsm = msg.get("gameStateMessage", {})
+                    if gsm.get("type") == "GameStateType_Full":
+                        self.zones.clear()
+                        self.objects.clear()
+                    if "turnInfo" in gsm:
+                        self.turn_info.update(gsm["turnInfo"])
+                    for p in gsm.get("players", []):
+                        sid = p.get("systemSeatNumber") or p.get("controllerSeatId")
+                        if sid and "lifeTotal" in p:
+                            self.player_life[int(sid)] = int(p["lifeTotal"])
+                    for z in gsm.get("zones", []):
+                        zid = int(z["zoneId"])
+                        self.zones.setdefault(zid, {}).update(z)
+                    for did in gsm.get("diffDeletedInstanceIds", []):
+                        self.objects.pop(int(did), None)
+                    for go in gsm.get("gameObjects", []):
+                        oid = int(go["instanceId"])
+                        self.objects[oid] = go
+                        grp = go.get("grpId")
+                        owner = go.get("ownerSeatId")
+                        if grp and owner and self.my_seat:
+                            if int(owner) != self.my_seat and oid not in self.my_seen_instances:
+                                if go.get("type") in ("GameObjectType_Card", "GameObjectType_SplitCard"):
+                                    self.my_seen_instances.add(oid)
+                                    self.opp_seen_grpids[int(grp)] = self.opp_seen_grpids.get(int(grp), 0) + 1
+                    self.active_mode = "MATCH"
+                    changed = True
+
+        return changed
+
+
+# ---------------------------------------------------------------------------
+# ez-pick Overlay GUI (Always-On-Top Strategic HUD + Auto-Arena Standby)
+# ---------------------------------------------------------------------------
+
+class EzPickApp:
+    def __init__(self, auto_watch_arena: bool = False) -> None:
+        self.auto_watch_arena = auto_watch_arena
+        self._window_visible = True
+        self._mtga_was_running = is_mtga_running()
+
+        self.root = tk.Tk()
+        self.root.title(f"{APP_NAME} — MTGA Draft Overlay")
+        self.root.configure(bg="#0f1117")
+        self.root.geometry("455x750+20+40")
+        self.root.minsize(385, 500)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-alpha", 0.94)
+
+        if self.auto_watch_arena and not self._mtga_was_running:
+            self.root.withdraw()
+            self._window_visible = False
+
+        self.pinned = tk.BooleanVar(value=True)
+        self.omni_mode = tk.BooleanVar(value=False)
+        self.italian_names = tk.BooleanVar(value=False)
+        self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
+        self.view_mode = tk.StringVar(value="AUTO")
+        self.locked_colors: List[str] = []
+
+        self.db = CardDatabase()
+        self.stats = SeventeenLandsClient()
+        self.scorer = DraftScorer(self.db, self.stats)
+        self.watcher = LogWatcher(LOG_PATH)
+
+        self.current_scored: List[ScoredPick] = []
+        self.current_pool: Dict[str, Any] = {}
+        self.color_btns: Dict[str, tk.Button] = {}
+
+        self._build_ui()
+
+        self.stats.load_set_async("TRK", callback=lambda: self.root.after(0, self.refresh_ui))
+        self.watcher.poll()
+        self.refresh_ui()
+        self.root.after(150, self._tick)
+        if self.auto_watch_arena:
+            self.root.after(1500, self._check_arena_presence)
+
+    def _check_arena_presence(self) -> None:
+        running = is_mtga_running()
+        if running and not self._window_visible:
+            # Arena just launched! Re-check DB if needed & pop up ez-pick
+            if not self.db.cards:
+                self.db = CardDatabase()
+                self.scorer = DraftScorer(self.db, self.stats)
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", self.pinned.get())
+            self._window_visible = True
+            self.refresh_ui()
+        elif not running and self._window_visible:
+            # Arena closed -> drop back to silent standby
+            self.root.withdraw()
+            self._window_visible = False
+        self._mtga_was_running = running
+        self.root.after(2000, self._check_arena_presence)
+
+    def _build_ui(self) -> None:
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure(
+            "Dark.Vertical.TScrollbar",
+            background="#262b38", troughcolor="#0f1117",
+            bordercolor="#0f1117", arrowcolor="#9ca3af",
+        )
+
+        # --- Top Brand Bar ---
+        top = tk.Frame(self.root, bg="#161925", pady=5, padx=8)
+        top.pack(fill="x")
+
+        tk.Label(
+            top, text=f"⚡ {APP_NAME}", bg="#161925", fg="#f5c542",
+            font=("Segoe UI", 11, "bold")
+        ).pack(side="left")
+
+        self.lbl_status = tk.Label(
+            top, text="Avvio...", bg="#161925", fg="#94a3b8",
+            font=("Segoe UI", 8)
+        )
+        self.lbl_status.pack(side="left", padx=(6, 0))
+
+        for txt, var, col, cmd in (
+            ("PIN", self.pinned, "#2563eb", self._toggle_pin),
+            ("OMNI", self.omni_mode, "#9333ea", self.refresh_ui),
+            ("IT", self.italian_names, "#0f766e", self.refresh_ui),
+            ("AUTO-ARENA", self.autostart_var, "#16a34a", self._toggle_autostart),
+        ):
+            tk.Checkbutton(
+                top, text=txt, variable=var, command=cmd,
+                bg="#161925", fg="#e2e8f0", selectcolor=col,
+                activebackground="#161925", activeforeground="#ffffff",
+                font=("Segoe UI", 7, "bold"), indicatoron=False, padx=5, pady=2, bd=0, cursor="hand2"
+            ).pack(side="right", padx=2)
+
+        # --- Nav Tabs + Opacity ---
+        nav = tk.Frame(self.root, bg="#12151f", pady=4, padx=8)
+        nav.pack(fill="x")
+        for label, val in (("AUTO", "AUTO"), ("DRAFT", "DRAFT"), ("POOL", "POOL"), ("MAZZO", "MAZZO"), ("MATCH", "MATCH")):
+            tk.Radiobutton(
+                nav, text=label, value=val, variable=self.view_mode,
+                command=self.refresh_ui, indicatoron=False,
+                bg="#1e2333", fg="#cbd5e1", selectcolor="#2563eb",
+                activebackground="#2a3147", activeforeground="#ffffff",
+                font=("Segoe UI", 8, "bold"), padx=7, pady=2, bd=0, cursor="hand2"
+            ).pack(side="left", padx=(0, 3))
+
+        self.alpha_scale = tk.Scale(
+            nav, from_=60, to=100, orient="horizontal", length=60,
+            showvalue=False, bg="#12151f", troughcolor="#262b38",
+            highlightthickness=0, sliderrelief="flat",
+            command=lambda v: self.root.attributes("-alpha", float(v) / 100.0)
+        )
+        self.alpha_scale.set(94)
+        self.alpha_scale.pack(side="right")
+
+        # --- Strategy Lock Bar ---
+        strat = tk.Frame(self.root, bg="#141824", pady=4, padx=8)
+        strat.pack(fill="x")
+        tk.Label(
+            strat, text="STRATEGIA:", bg="#141824", fg="#94a3b8",
+            font=("Segoe UI", 7, "bold")
+        ).pack(side="left", padx=(0, 5))
+
+        self.btn_auto_col = tk.Button(
+            strat, text="AUTO", command=self._clear_color_lock,
+            bg="#2563eb", fg="#ffffff", font=("Segoe UI", 7, "bold"),
+            bd=0, padx=6, pady=1, cursor="hand2"
+        )
+        self.btn_auto_col.pack(side="left", padx=(0, 4))
+
+        for c in "WUBRG":
+            b = tk.Button(
+                strat, text=c, command=lambda col=c: self._toggle_color_lock(col),
+                bg="#1e2333", fg="#94a3b8", font=("Segoe UI", 8, "bold"),
+                width=2, bd=0, pady=1, cursor="hand2"
+            )
+            b.pack(side="left", padx=1)
+            self.color_btns[c] = b
+
+        tk.Button(
+            strat, text="🧪 Test", command=self._simulate_trk_pack,
+            bg="#262c3d", fg="#93c5fd", activebackground="#334155",
+            activeforeground="#ffffff", font=("Segoe UI", 7, "bold"), bd=0, padx=6, pady=2, cursor="hand2"
+        ).pack(side="right", padx=(3, 0))
+
+        self.btn_sim_pick = tk.Button(
+            strat, text="▶ Pick #1", command=self._simulate_take_top,
+            bg="#1e3a2f", fg="#34d399", activebackground="#14532d",
+            activeforeground="#ffffff", font=("Segoe UI", 7, "bold"), bd=0, padx=6, pady=2, cursor="hand2"
+        )
+
+        # --- Headline + Strategic Plan Banner ---
+        self.header_frame = tk.Frame(self.root, bg="#181c29", pady=5, padx=10)
+        self.header_frame.pack(fill="x", pady=(1, 0))
+
+        self.lbl_headline = tk.Label(
+            self.header_frame, text=f"{APP_NAME} in attesa di MTGA...", bg="#181c29", fg="#f8fafc",
+            font=("Segoe UI", 10, "bold"), anchor="w"
+        )
+        self.lbl_headline.pack(fill="x")
+
+        self.lbl_strategy = tk.Label(
+            self.header_frame, text="", bg="#181c29", fg="#fbbf24",
+            font=("Segoe UI", 8, "bold"), anchor="w", justify="left", wraplength=425
+        )
+        self.lbl_strategy.pack(fill="x", pady=(2, 0))
+
+        self.lbl_sub = tk.Label(
+            self.header_frame, text="", bg="#181c29", fg="#94a3b8",
+            font=("Segoe UI", 8), anchor="w"
+        )
+        self.lbl_sub.pack(fill="x", pady=(1, 0))
+
+        # --- Scrollable Main Body ---
+        body_wrap = tk.Frame(self.root, bg="#0f1117")
+        body_wrap.pack(fill="both", expand=True)
+
+        self.canvas = tk.Canvas(body_wrap, bg="#0f1117", highlightthickness=0)
+        self.scrollbar = ttk.Scrollbar(
+            body_wrap, orient="vertical", command=self.canvas.yview,
+            style="Dark.Vertical.TScrollbar"
+        )
+        self.list_frame = tk.Frame(self.canvas, bg="#0f1117")
+        self.list_frame.bind(
+            "<Configure>",
+            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
+        )
+        self._canvas_win = self.canvas.create_window((0, 0), window=self.list_frame, anchor="nw")
+        self.canvas.bind(
+            "<Configure>",
+            lambda e: self.canvas.itemconfig(self._canvas_win, width=e.width),
+        )
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.scrollbar.pack(side="right", fill="y")
+        self.canvas.bind_all(
+            "<MouseWheel>",
+            lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"),
+        )
+
+        # --- Card Inspector Footer ---
+        self.footer = tk.Frame(self.root, bg="#161925", pady=6, padx=10)
+        self.footer.pack(fill="x", side="bottom")
+
+        self.lbl_insp_title = tk.Label(
+            self.footer, text="Clicca una carta per testo e dettagli",
+            bg="#161925", fg="#f5c542", font=("Segoe UI", 9, "bold"), anchor="w"
+        )
+        self.lbl_insp_title.pack(fill="x")
+
+        self.lbl_insp_meta = tk.Label(
+            self.footer, text="", bg="#161925", fg="#93c5fd",
+            font=("Segoe UI", 8), anchor="w"
+        )
+        self.lbl_insp_meta.pack(fill="x")
+
+        self.lbl_insp_text = tk.Label(
+            self.footer, text="", bg="#161925", fg="#cbd5e1",
+            font=("Segoe UI", 8), anchor="w", justify="left", wraplength=425
+        )
+        self.lbl_insp_text.pack(fill="x", pady=(2, 0))
+
+        self.lbl_17l = tk.Label(
+            self.footer, text=self.stats.status_text, bg="#161925", fg="#64748b",
+            font=("Segoe UI", 7), anchor="w"
+        )
+        self.lbl_17l.pack(fill="x", pady=(4, 0))
+
+    def _toggle_pin(self) -> None:
+        self.root.attributes("-topmost", self.pinned.get())
+
+    def _toggle_autostart(self) -> None:
+        desired = self.autostart_var.get()
+        ok = set_autostart(desired)
+        if not ok:
+            self.autostart_var.set(is_autostart_enabled())
+        msg = "Avvio automatico con MTGA ATTIVO!" if self.autostart_var.get() else "Avvio automatico con MTGA disattivato."
+        self.lbl_17l.config(text=f"{msg}  |  {self.stats.status_text}")
+
+    def _clear_color_lock(self) -> None:
+        self.locked_colors.clear()
+        self._update_color_btn_styles()
+        self.refresh_ui()
+
+    def _toggle_color_lock(self, col: str) -> None:
+        if col in self.locked_colors:
+            self.locked_colors.remove(col)
+        else:
+            if len(self.locked_colors) >= 2:
+                self.locked_colors.pop(0)
+            self.locked_colors.append(col)
+        self._update_color_btn_styles()
+        self.refresh_ui()
+
+    def _update_color_btn_styles(self) -> None:
+        if not self.locked_colors:
+            self.btn_auto_col.config(bg="#2563eb", fg="#ffffff")
+        else:
+            self.btn_auto_col.config(bg="#1e2333", fg="#94a3b8")
+        for c, b in self.color_btns.items():
+            if c in self.locked_colors:
+                b.config(bg=MANA_BG[c], fg=MANA_FG[c])
+            else:
+                b.config(bg="#1e2333", fg="#94a3b8")
+
+    def _make_random_trk_pack(self, size: int = 14) -> List[int]:
+        trk_by_r: Dict[str, List[int]] = {"R": [], "U": [], "C": []}
+        for c in self.db.cards.values():
+            if c.expansion == "TRK" and c.rarity in trk_by_r and not c.is_land:
+                trk_by_r[c.rarity].append(c.grp_id)
+        pack: List[int] = []
+        r_n = 1 if size >= 12 else 0
+        u_n = min(3, max(0, size - 8))
+        c_n = max(1, size - r_n - u_n)
+        if r_n and trk_by_r["R"]:
+            pack.extend(random.sample(trk_by_r["R"], min(r_n, len(trk_by_r["R"]))))
+        if u_n and trk_by_r["U"]:
+            pack.extend(random.sample(trk_by_r["U"], min(u_n, len(trk_by_r["U"]))))
+        if trk_by_r["C"]:
+            pack.extend(random.sample(trk_by_r["C"], min(c_n, len(trk_by_r["C"]))))
+        return pack
+
+    def _simulate_trk_pack(self) -> None:
+        self.watcher.is_test_mode = True
+        self.watcher.draft_event = "TEST_TRK_QuickDraft"
+        self.watcher.draft_pack_num = 1
+        self.watcher.draft_pick_num = 1
+        self.watcher.draft_picked = []
+        self.watcher.draft_pack = self._make_random_trk_pack(14)
+        self.view_mode.set("DRAFT")
+        self.refresh_ui()
+
+    def _simulate_take_top(self) -> None:
+        if not self.watcher.is_test_mode or not self.current_scored:
+            return
+        self.watcher.draft_picked.append(self.current_scored[0].card.grp_id)
+        next_pick = self.watcher.draft_pick_num + 1
+        next_pack = self.watcher.draft_pack_num
+        if next_pick > 14:
+            next_pick = 1
+            next_pack += 1
+        if next_pack > 3:
+            self.view_mode.set("MAZZO")
+            self.refresh_ui()
+            return
+        self.watcher.draft_pack_num = next_pack
+        self.watcher.draft_pick_num = next_pick
+        self.watcher.draft_pack = self._make_random_trk_pack(15 - next_pick)
+        self.refresh_ui()
+
+    def _tick(self) -> None:
+        try:
+            if self._window_visible and self.watcher.poll():
+                if self.watcher.is_omni_event and not self.omni_mode.get():
+                    self.omni_mode.set(True)
+                if self.watcher._draft_completed and self.view_mode.get() in ("AUTO", "DRAFT"):
+                    self.view_mode.set("MAZZO")
+                self.refresh_ui()
+        except Exception:
+            pass
+        self.root.after(150 if self._window_visible else 1000, self._tick)
+
+    def _clear_list(self) -> None:
+        for w in self.list_frame.winfo_children():
+            w.destroy()
+
+    def _card_display_name(self, c: CardInfo) -> str:
+        return c.name_it if self.italian_names.get() else c.name_en
+
+    def _inspect_pick(self, sp: ScoredPick) -> None:
+        c = sp.card
+        pt = f" [{c.pt_str}]" if c.pt_str else ""
+        self.lbl_insp_title.config(
+            text=f"{self._card_display_name(c)}  {c.mana_cost}{pt}  —  {sp.grade} ({sp.total_score:.0f})"
+        )
+        parts = [f"Base {sp.base_score:.0f}"]
+        if sp.color_bonus:
+            parts.append(f"Colore {sp.color_bonus:+.0f}")
+        if sp.curve_bonus:
+            parts.append(f"Mazzo/Curva {sp.curve_bonus:+.0f}")
+        if sp.synergy_bonus:
+            parts.append(f"Sinergia {sp.synergy_bonus:+.0f}")
+        if sp.rating:
+            if sp.rating.gih_wr is not None:
+                parts.append(f"17L GIH {sp.rating.gih_wr*100:.1f}%")
+            if sp.rating.alsa is not None:
+                parts.append(f"ALSA {sp.rating.alsa:.2f}")
+            if sp.rating.pick_rate is not None:
+                parts.append(f"Pick% {sp.rating.pick_rate*100:.0f}%")
+        tline = " ".join(c.types) + (f" — {' '.join(c.subtypes)}" if c.subtypes else "")
+        self.lbl_insp_meta.config(text=f"{tline}  |  " + " · ".join(parts))
+        txt = c.text_it if self.italian_names.get() else c.text_en
+        self.lbl_insp_text.config(text=txt[:340] if txt else "(Nessun testo abilità)")
+
+    def _export_state(self) -> None:
+        try:
+            payload: Dict[str, Any] = {
+                "app": APP_NAME,
+                "timestamp": time.strftime("%H:%M:%S"),
+                "mode": self.watcher.active_mode,
+                "is_test": self.watcher.is_test_mode,
+                "draft_event": self.watcher.draft_event,
+                "pack_num": self.watcher.draft_pack_num,
+                "pick_num": self.watcher.draft_pick_num,
+                "omni": self.omni_mode.get(),
+                "locked_colors": self.locked_colors,
+                "pack_ranked": [
+                    {
+                        "name": sp.card.name_en,
+                        "name_it": sp.card.name_it,
+                        "mana": sp.card.mana_cost,
+                        "rarity": sp.card.rarity,
+                        "grade": sp.grade,
+                        "score": round(sp.total_score, 1),
+                        "base": round(sp.base_score, 1),
+                        "color_bonus": round(sp.color_bonus, 1),
+                        "curve_bonus": round(sp.curve_bonus, 1),
+                        "synergy_bonus": round(sp.synergy_bonus, 1),
+                        "source": sp.source_tag,
+                        "reasons": sp.reasons,
+                        "text": sp.card.text_en,
+                    }
+                    for sp in self.current_scored
+                ],
+                "pool": {
+                    "count": len(self.watcher.draft_picked),
+                    "playables": self.current_pool.get("playables", 0),
+                    "top_colors": self.current_pool.get("top_colors", []),
+                    "archetype": self.current_pool.get("archetype", ""),
+                    "phase": self.current_pool.get("phase_label", ""),
+                    "needs": self.current_pool.get("needs", []),
+                    "curve": self.current_pool.get("curve", {}),
+                    "creatures": self.current_pool.get("creatures", 0),
+                    "removal": self.current_pool.get("removal", 0),
+                    "cards": [self.db.get(g).name_en for g in self.watcher.draft_picked],
+                },
+            }
+            with open(STATE_EXPORT_PATH, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def refresh_ui(self) -> None:
+        self.lbl_17l.config(text=self.stats.status_text)
+        log_ok = "Log OK" if self.watcher.detailed_logs is not False else "⚠ Attiva Log Dettagliati!"
+        self.lbl_status.config(
+            text=f"{log_ok} · DB {len(self.db.cards)}",
+            fg="#34d399" if self.watcher.detailed_logs is not False else "#f87171",
+        )
+
+        if self.watcher.is_test_mode:
+            self.btn_sim_pick.pack(side="right", padx=(3, 0))
+        else:
+            self.btn_sim_pick.pack_forget()
+
+        mode = self.view_mode.get()
+        if mode == "AUTO":
+            mode = self.watcher.active_mode if self.watcher.active_mode in ("DRAFT", "MATCH") else "DRAFT"
+
+        if self.watcher.draft_pack:
+            exp = self.db.get(self.watcher.draft_pack[0]).expansion
+            if exp and exp not in self.stats.loaded_sets:
+                self.stats.load_set_async(exp, callback=lambda: self.root.after(0, self.refresh_ui))
+
+        if mode == "DRAFT":
+            self._render_draft()
+        elif mode == "POOL":
+            self._render_pool()
+        elif mode == "MAZZO":
+            self._render_deck()
+        else:
+            self._render_match()
+
+    def _render_draft(self) -> None:
+        self._clear_list()
+        pack = self.watcher.draft_pack
+        picked = self.watcher.draft_picked
+
+        if not pack:
+            self.lbl_headline.config(text=f"🎯 {APP_NAME} pronto per il Draft!")
+            self.lbl_strategy.config(text="Appena apri Pack 1 su MTGA apparirà qui in <30ms (nessun draft attivo ora).")
+            self.lbl_sub.config(text="Usa '🧪 Test' per simulare un draft o 'MATCH' per vedere la partita live.")
+            return
+
+        scored, pool = self.scorer.score_pack(
+            pack, picked,
+            self.watcher.draft_pack_num or 1,
+            self.watcher.draft_pick_num or 1,
+            omni=self.omni_mode.get(),
+            locked_colors=self.locked_colors or None,
+        )
+        self.current_scored = scored
+        self.current_pool = pool
+        self._export_state()
+
+        test_prefix = "🧪 [TEST] " if self.watcher.is_test_mode else ""
+        omni_tag = " [OMNISCIENCE]" if self.omni_mode.get() else ""
+        self.lbl_headline.config(
+            text=f"{test_prefix}Pack {self.watcher.draft_pack_num} · Pick {self.watcher.draft_pick_num} ({len(pack)} carte){omni_tag}"
+        )
+
+        cols_str = "".join(pool["top_colors"]) if pool["top_colors"] else "Aperto"
+        arch = f" {pool['archetype']}" if pool["archetype"] else ""
+        needs_str = " · SERVE: " + ", ".join(pool["needs"]) if pool["needs"] else ""
+        self.lbl_strategy.config(
+            text=f"🧭 {pool['phase_label']} | {cols_str}{arch}{needs_str}"
+        )
+
+        c = pool["curve"]
+        self.lbl_sub.config(
+            text=f"Giocabili: {pool['playables']}/23 (Pool {pool['count']}) · Cr:{pool['creatures']}/{pool['target_creatures']} · Rim:{pool['removal']} · Fix:{pool['fixing']} · Curva 1:{c[1]} 2:{c[2]} 3:{c[3]} 4:{c[4]} 5+:{c[5]}"
+        )
+
+        for idx, sp in enumerate(scored):
+            card = sp.card
+            if idx == 0:
+                row_bg, border_col, rank_fg = "#1f2b1e", "#f5c542", "#f5c542"
+            elif idx in (1, 2):
+                row_bg, border_col, rank_fg = "#172329", "#34d399", "#34d399"
+            else:
+                row_bg = "#151823" if idx % 2 == 0 else "#12151f"
+                border_col, rank_fg = "#1e2333", "#64748b"
+
+            row = tk.Frame(
+                self.list_frame, bg=row_bg, highlightbackground=border_col,
+                highlightthickness=1 if idx < 3 else 0, pady=4, padx=6, cursor="hand2"
+            )
+            row.pack(fill="x", padx=6, pady=2)
+
+            left = tk.Frame(row, bg=row_bg)
+            left.pack(side="left", fill="y")
+            tk.Label(left, text=f"#{idx+1}", bg=row_bg, fg=rank_fg, font=("Segoe UI", 9, "bold"), width=3, anchor="w").pack(side="left")
+
+            grade_bg = "#f5c542" if sp.total_score >= 81 else ("#10b981" if sp.total_score >= 65 else ("#3b82f6" if sp.total_score >= 54 else "#475569"))
+            grade_fg = "#0f1117" if sp.total_score >= 65 else "#f8fafc"
+            tk.Label(left, text=sp.grade, bg=grade_bg, fg=grade_fg, font=("Segoe UI", 9, "bold"), width=3, pady=1).pack(side="left", padx=(0, 5))
+
+            ck = card.color_key
+            tk.Label(left, text=card.color_str[:2], bg=MANA_BG[ck], fg=MANA_FG[ck], font=("Segoe UI", 7, "bold"), width=3, pady=1).pack(side="left", padx=(0, 6))
+
+            mid = tk.Frame(row, bg=row_bg)
+            mid.pack(side="left", fill="x", expand=True)
+
+            name_line = tk.Frame(mid, bg=row_bg)
+            name_line.pack(fill="x")
+            tk.Label(name_line, text=card.rarity, bg=row_bg, fg=RARITY_COLOR.get(card.rarity, "#cbd5e1"), font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 4))
+            tk.Label(
+                name_line, text=self._card_display_name(card), bg=row_bg,
+                fg="#ffffff" if idx < 3 else "#e2e8f0",
+                font=("Segoe UI", 9, "bold" if idx < 3 else "normal"), anchor="w"
+            ).pack(side="left")
+            if sp.role_badge:
+                tk.Label(
+                    name_line, text=sp.role_badge, bg="#2563eb", fg="#ffffff",
+                    font=("Segoe UI", 6, "bold"), padx=3
+                ).pack(side="left", padx=(5, 0))
+
+            reason_txt = " · ".join(sp.reasons) if sp.reasons else card.mana_cost
+            tk.Label(mid, text=reason_txt, bg=row_bg, fg="#94a3b8", font=("Segoe UI", 7), anchor="w").pack(fill="x")
+
+            right = tk.Frame(row, bg=row_bg)
+            right.pack(side="right")
+            tk.Label(right, text=card.mana_cost, bg=row_bg, fg="#cbd5e1", font=("Segoe UI", 8), anchor="e").pack(anchor="e")
+            delta = sp.color_bonus + sp.curve_bonus + sp.synergy_bonus
+            d_txt = f" ({delta:+.0f})" if abs(delta) >= 1 else ""
+            tk.Label(
+                right, text=f"{sp.total_score:.0f}{d_txt} {sp.source_tag}",
+                bg=row_bg, fg=rank_fg if idx < 3 else "#64748b",
+                font=("Segoe UI", 7, "bold"), anchor="e"
+            ).pack(anchor="e")
+
+            def _bind_all(widget, pick_obj=sp):
+                widget.bind("<Button-1>", lambda e, p=pick_obj: self._inspect_pick(p))
+                for ch in widget.winfo_children():
+                    _bind_all(ch, pick_obj)
+
+            _bind_all(row, sp)
+
+        if scored:
+            self._inspect_pick(scored[0])
+
+    def _render_pool(self) -> None:
+        self._clear_list()
+        picked = self.watcher.draft_picked
+        pool = self.scorer.analyze_pool(picked, locked_colors=self.locked_colors or None)
+        test_prefix = "🧪 [TEST] " if self.watcher.is_test_mode else ""
+        self.lbl_headline.config(text=f"{test_prefix}📦 Pool Draftato — {len(picked)} carte")
+        cols_str = "".join(pool["top_colors"]) if pool["top_colors"] else "Aperto"
+        arch = f" · {pool['archetype']}" if pool["archetype"] else ""
+        self.lbl_strategy.config(text=f"🧭 {cols_str}{arch} · Giocabili in colore: {pool['playables']}/23")
+        self.lbl_sub.config(text=f"Creature: {pool['creatures']}/{pool['target_creatures']} | Non-creature: {pool['noncreatures']} | Rimozioni: {pool['removal']} | Fixing: {pool['fixing']}")
+
+        if not picked:
+            tk.Label(self.list_frame, text="Nessuna carta piccata finora.", bg="#0f1117", fg="#64748b", font=("Segoe UI", 9), pady=20).pack()
+            return
+
+        cards = [self.db.get(g) for g in picked]
+        cards.sort(key=lambda c: (c.is_land, c.cmc, c.color_str, c.name_en))
+        counts: Dict[int, int] = {}
+        ordered: List[CardInfo] = []
+        for c in cards:
+            if c.grp_id not in counts:
+                ordered.append(c)
+            counts[c.grp_id] = counts.get(c.grp_id, 0) + 1
+
+        for c in ordered:
+            row = tk.Frame(self.list_frame, bg="#151823", pady=3, padx=8)
+            row.pack(fill="x", padx=6, pady=1)
+            ck = c.color_key
+            tk.Label(row, text=f"{counts[c.grp_id]}x", bg="#151823", fg="#f5c542", font=("Segoe UI", 8, "bold"), width=3).pack(side="left")
+            tk.Label(row, text=c.color_str[:2], bg=MANA_BG[ck], fg=MANA_FG[ck], font=("Segoe UI", 7, "bold"), width=3).pack(side="left", padx=(0, 6))
+            tk.Label(row, text=self._card_display_name(c), bg="#151823", fg="#e2e8f0", font=("Segoe UI", 9)).pack(side="left")
+            tk.Label(row, text=c.mana_cost, bg="#151823", fg="#94a3b8", font=("Segoe UI", 8)).pack(side="right")
+
+    def _render_deck(self) -> None:
+        self._clear_list()
+        picked = self.watcher.draft_picked
+        if not picked:
+            self.lbl_headline.config(text=f"🃏 {APP_NAME} Auto-Deckbuilder (40 carte)")
+            self.lbl_strategy.config(text="Appena picchi carte nel draft, qui vedrai la lista ottimale da 40 carte + terre base!")
+            self.lbl_sub.config(text="")
+            return
+
+        deck = self.scorer.build_40_card_deck(picked, locked_colors=self.locked_colors or None, omni=self.omni_mode.get())
+        main = deck["main"]
+        side = deck["side"]
+        basics = deck["basics"]
+        total_cards = len(main) + sum(basics.values())
+        self.lbl_headline.config(text=f"🃏 Mazzo Consigliato ({total_cards} carte) — {''.join(deck['top_colors'])}")
+        self.lbl_strategy.config(text=f"Archetipo: {deck['archetype'] or 'Midrange'} | Terre base: " + (", ".join(f"{cnt}× {BASIC_LAND_NAME[col]}" for col, cnt in basics.items()) or "0"))
+        self.lbl_sub.config(text=f"Main: {len(main)} magie/terre non-base + {sum(basics.values())} terre base | Tagli (Side): {len(side)}")
+
+        def sec(title, fg):
+            tk.Label(self.list_frame, text=title, bg="#181c29", fg=fg, font=("Segoe UI", 8, "bold"), anchor="w", padx=8, pady=3).pack(fill="x", pady=(6, 2))
+
+        sec(f"✅ MAINDECK ({len(main)})", "#34d399")
+        for c in sorted(main, key=lambda c: (c.is_land, c.cmc, c.name_en)):
+            r = tk.Frame(self.list_frame, bg="#151823", pady=2, padx=8)
+            r.pack(fill="x", padx=6, pady=1)
+            ck = c.color_key
+            tk.Label(r, text=c.color_str[:2], bg=MANA_BG[ck], fg=MANA_FG[ck], font=("Segoe UI", 7, "bold"), width=3).pack(side="left", padx=(0, 6))
+            tk.Label(r, text=self._card_display_name(c), bg="#151823", fg="#e2e8f0", font=("Segoe UI", 8)).pack(side="left")
+            tk.Label(r, text=c.mana_cost, bg="#151823", fg="#94a3b8", font=("Segoe UI", 8)).pack(side="right")
+
+        if basics:
+            sec(f"🌍 TERRE BASE ({sum(basics.values())})", "#fbbf24")
+            for col, cnt in basics.items():
+                r = tk.Frame(self.list_frame, bg="#151823", pady=2, padx=8)
+                r.pack(fill="x", padx=6, pady=1)
+                tk.Label(r, text=f"{cnt}x", bg="#151823", fg="#f5c542", font=("Segoe UI", 8, "bold"), width=3).pack(side="left")
+                tk.Label(r, text=col, bg=MANA_BG[col], fg=MANA_FG[col], font=("Segoe UI", 7, "bold"), width=3).pack(side="left", padx=(0, 6))
+                tk.Label(r, text=f"{BASIC_LAND_NAME[col]} ({COLOR_ITALIAN[col]})", bg="#151823", fg="#e2e8f0", font=("Segoe UI", 8)).pack(side="left")
+
+        if side:
+            sec(f"✂️ TAGLI / SIDEBOARD ({len(side)})", "#94a3b8")
+            for c in side:
+                r = tk.Frame(self.list_frame, bg="#12151f", pady=2, padx=8)
+                r.pack(fill="x", padx=6, pady=1)
+                tk.Label(r, text=self._card_display_name(c), bg="#12151f", fg="#64748b", font=("Segoe UI", 8)).pack(side="left")
+                tk.Label(r, text=c.mana_cost, bg="#12151f", fg="#475569", font=("Segoe UI", 8)).pack(side="right")
+
+    def _render_match(self) -> None:
+        self._clear_list()
+        w = self.watcher
+        my_seat = w.my_seat
+        opp_seat = 2 if my_seat == 1 else (1 if my_seat == 2 else None)
+        my_name = w.players.get(my_seat, "Tu") if my_seat else "Tu"
+        opp_name = w.players.get(opp_seat, "Avversario") if opp_seat else "Avversario"
+        my_life = w.player_life.get(my_seat, "?") if my_seat else "?"
+        opp_life = w.player_life.get(opp_seat, "?") if opp_seat else "?"
+        turn_n = w.turn_info.get("turnNumber", "?")
+        phase = str(w.turn_info.get("phase", "")).replace("Phase_", "")
+        active_sid = w.turn_info.get("activePlayer")
+        whose = "TUO TURNO" if active_sid == my_seat else ("TURNO OPP" if active_sid else "")
+
+        self.lbl_headline.config(text=f"⚔️ {my_name} ({my_life}♥) vs {opp_name} ({opp_life}♥)")
+        self.lbl_strategy.config(text=f"Turno {turn_n} · {phase} · {whose}")
+        self.lbl_sub.config(text=f"Evento: {w.match_event or 'Match'}")
+
+        my_hand: List[CardInfo] = []
+        my_bf: List[Tuple[CardInfo, bool, str]] = []
+        opp_bf: List[Tuple[CardInfo, bool, str]] = []
+        lib_count = 0
+
+        for z in w.zones.values():
+            zt = z.get("type", "")
+            owner = z.get("ownerSeatId")
+            ids = z.get("objectInstanceIds", [])
+            if zt == "ZoneType_Library" and owner == my_seat:
+                lib_count = len(ids)
+            elif zt == "ZoneType_Hand" and owner == my_seat:
+                for oid in ids:
+                    obj = w.objects.get(oid)
+                    if obj and obj.get("grpId"):
+                        my_hand.append(self.db.get(int(obj["grpId"])))
+            elif zt == "ZoneType_Battlefield":
+                for oid in ids:
+                    obj = w.objects.get(oid)
+                    if not obj or not obj.get("grpId"):
+                        continue
+                    c = self.db.get(int(obj["grpId"]))
+                    tapped = bool(obj.get("isTapped"))
+                    pt = f"{obj['power'].get('value')}/{obj['toughness'].get('value')}" if ("power" in obj and "toughness" in obj) else ""
+                    if obj.get("controllerSeatId") == my_seat:
+                        my_bf.append((c, tapped, pt))
+                    else:
+                        opp_bf.append((c, tapped, pt))
+
+        def section(title: str, fg: str = "#93c5fd"):
+            tk.Label(self.list_frame, text=title, bg="#181c29", fg=fg, font=("Segoe UI", 8, "bold"), anchor="w", padx=8, pady=3).pack(fill="x", pady=(6, 2))
+
+        def card_row(c: CardInfo, suffix: str = ""):
+            r = tk.Frame(self.list_frame, bg="#151823", pady=2, padx=8)
+            r.pack(fill="x", padx=6, pady=1)
+            ck = c.color_key
+            tk.Label(r, text=c.color_str[:2], bg=MANA_BG[ck], fg=MANA_FG[ck], font=("Segoe UI", 7, "bold"), width=3).pack(side="left", padx=(0, 6))
+            tk.Label(r, text=self._card_display_name(c), bg="#151823", fg="#e2e8f0", font=("Segoe UI", 8)).pack(side="left")
+            tk.Label(r, text=suffix or c.mana_cost, bg="#151823", fg="#94a3b8", font=("Segoe UI", 8)).pack(side="right")
+
+        section(f"✋ TUA MANO ({len(my_hand)}) — Grimorio: {lib_count}", "#34d399")
+        for c in my_hand:
+            card_row(c)
+        section(f"🛡️ TUO CAMPO ({len(my_bf)})", "#60a5fa")
+        for c, tap, pt in my_bf:
+            card_row(c, f"{pt} {'[TAP]' if tap else ''}".strip())
+        section(f"💀 CAMPO AVVERSARIO ({len(opp_bf)})", "#f87171")
+        for c, tap, pt in opp_bf:
+            card_row(c, f"{pt} {'[TAP]' if tap else ''}".strip())
+        section(f"👁️ CARTE AVVERSARIO VISTE ({sum(w.opp_seen_grpids.values())})", "#fbbf24")
+        for gid, cnt in sorted(w.opp_seen_grpids.items(), key=lambda kv: kv[1], reverse=True):
+            c = self.db.get(gid)
+            card_row(c, f"{cnt}x  {c.mana_cost}")
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def main() -> None:
+    auto_mode = "--auto" in sys.argv
+    mutex = acquire_single_instance_mutex()
+    if mutex is None:
+        sys.exit(0)
+    app = EzPickApp(auto_watch_arena=auto_mode)
+    app.run()
+
+
+if __name__ == "__main__":
+    main()
