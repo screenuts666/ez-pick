@@ -11,6 +11,7 @@ Launch modes:
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import glob
 import json
 import os
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -112,38 +114,88 @@ TRK_ARCHETYPES: Dict[Tuple[str, str], Tuple[str, List[str], int, int, bool]] = {
 
 
 # ---------------------------------------------------------------------------
-# Windows Helpers (MTGA Detection, Single Instance, Startup Shortcut)
+# Windows Helpers (Kernel Process Detection, Single Instance, Startup Shortcut)
 # ---------------------------------------------------------------------------
 
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
 def is_mtga_running() -> bool:
-    """Zero-overhead Win32 check for the MTGA window (no subprocess spawned)."""
+    """Zero-subprocess Win32 kernel process snapshot check for MTGA.exe (<0.5ms, immune to window/fullscreen changes)."""
     if sys.platform != "win32":
         return True
     try:
-        hwnd = ctypes.windll.user32.FindWindowW(None, "MTGA")
-        return bool(hwnd)
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return True
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            if k32.Process32FirstW(snap, ctypes.byref(entry)):
+                while True:
+                    if entry.szExeFile.lower() == "mtga.exe":
+                        return True
+                    if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                        break
+            return False
+        finally:
+            k32.CloseHandle(snap)
     except Exception:
         return True
 
 
-def acquire_single_instance_mutex() -> Optional[int]:
-    """Prevents duplicate ez-pick instances; brings existing window to front if already open."""
+_MUTEX_HANDLE = None
+
+
+def acquire_single_instance_mutex() -> bool:
+    """Prevents duplicate ez-pick instances using proper Win32 HANDLE + get_last_error."""
+    global _MUTEX_HANDLE
     if sys.platform != "win32":
-        return 1
+        return True
     try:
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.CreateMutexW(None, False, "Local\\ez_pick_mtga_overlay_mutex")
-        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-            # If user manually launched ez-pick while an instance exists, bring it to front
-            user32 = ctypes.windll.user32
-            hwnd = user32.FindWindowW(None, f"{APP_NAME} — MTGA Draft Overlay")
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        handle = k32.CreateMutexW(None, False, "Local\\ez_pick_mtga_overlay_mutex")
+        err = ctypes.get_last_error()
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            if handle:
+                k32.CloseHandle(handle)
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            u32.FindWindowW.restype = wintypes.HWND
+            hwnd = u32.FindWindowW(None, f"{APP_NAME} — MTGA Draft Overlay")
             if hwnd:
-                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                user32.SetForegroundWindow(hwnd)
-            return None
-        return int(handle)
+                u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                u32.SetForegroundWindow(hwnd)
+            return False
+        _MUTEX_HANDLE = handle
+        return True
     except Exception:
-        return 1
+        return True
 
 
 def is_autostart_enabled() -> bool:
@@ -1579,6 +1631,7 @@ class EzPickApp:
         self.auto_watch_arena = auto_watch_arena
         self._window_visible = True
         self._mtga_was_running = is_mtga_running()
+        self._mtga_absent_streak = 0
 
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} — MTGA Draft Overlay")
@@ -1621,25 +1674,30 @@ class EzPickApp:
 
     def _check_arena_presence(self) -> None:
         running = is_mtga_running()
-        if running and not self._mtga_was_running:
-            if not self.db.cards:
-                self.db = CardDatabase()
-                self.scorer = DraftScorer(self.db, self.stats)
-            if self.auto_watch_arena and not self._window_visible:
-                self.root.deiconify()
-                self.root.lift()
-                self.root.attributes("-topmost", self.pinned.get())
-                self._window_visible = True
-            self.refresh_ui()
-        elif not running and self._mtga_was_running:
-            # Arena closed -> wipe stale match data immediately
-            self.watcher.clear_match_state()
-            if self.auto_watch_arena and self._window_visible:
-                self.root.withdraw()
-                self._window_visible = False
-            else:
+        if running:
+            self._mtga_absent_streak = 0
+            if not self._mtga_was_running:
+                if not self.db.cards:
+                    self.db = CardDatabase()
+                    self.scorer = DraftScorer(self.db, self.stats)
+                if self.auto_watch_arena and not self._window_visible:
+                    self.root.deiconify()
+                    self.root.lift()
+                    self.root.attributes("-topmost", self.pinned.get())
+                    self._window_visible = True
                 self.refresh_ui()
-        self._mtga_was_running = running
+            self._mtga_was_running = True
+        else:
+            self._mtga_absent_streak += 1
+            # Require 3 consecutive checks (~6s) without MTGA.exe before hiding/clearing
+            if self._mtga_absent_streak >= 3 and self._mtga_was_running:
+                self._mtga_was_running = False
+                self.watcher.clear_match_state()
+                if self.auto_watch_arena and self._window_visible:
+                    self.root.withdraw()
+                    self._window_visible = False
+                else:
+                    self.refresh_ui()
         self.root.after(2000, self._check_arena_presence)
 
     def _build_ui(self) -> None:
@@ -2322,12 +2380,21 @@ class EzPickApp:
 
 
 def main() -> None:
-    auto_mode = "--auto" in sys.argv
-    mutex = acquire_single_instance_mutex()
-    if mutex is None:
-        sys.exit(0)
-    app = EzPickApp(auto_watch_arena=auto_mode)
-    app.run()
+    try:
+        auto_mode = "--auto" in sys.argv
+        if not acquire_single_instance_mutex():
+            sys.exit(0)
+        app = EzPickApp(auto_watch_arena=auto_mode)
+        app.run()
+    except Exception:
+        try:
+            err_path = os.path.join(DATA_DIR, "ez_pick_error.log")
+            with open(err_path, "a", encoding="utf-8") as f:
+                f.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+                f.write(traceback.format_exc())
+        except Exception:
+            pass
+        raise
 
 
 if __name__ == "__main__":
