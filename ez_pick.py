@@ -198,6 +198,37 @@ def acquire_single_instance_mutex() -> bool:
         return True
 
 
+def disable_window_maximize(tk_root: tk.Tk) -> None:
+    """Disables the Windows Maximize button (WS_MAXIMIZEBOX) so the overlay can never go fullscreen."""
+    if sys.platform != "win32":
+        return
+    try:
+        tk_root.update_idletasks()
+        u32 = ctypes.windll.user32
+        u32.GetParent.argtypes = [wintypes.HWND]
+        u32.GetParent.restype = wintypes.HWND
+        u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.GetWindowLongW.restype = ctypes.c_long
+        u32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        u32.SetWindowLongW.restype = ctypes.c_long
+        u32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        hwnd = u32.GetParent(tk_root.winfo_id()) or tk_root.winfo_id()
+        GWL_STYLE = -16
+        WS_MAXIMIZEBOX = 0x00010000
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOZORDER = 0x0004
+        SWP_FRAMECHANGED = 0x0020
+        style = u32.GetWindowLongW(hwnd, GWL_STYLE)
+        u32.SetWindowLongW(hwnd, GWL_STYLE, style & ~WS_MAXIMIZEBOX)
+        u32.SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
+    except Exception:
+        pass
+
+
 def is_autostart_enabled() -> bool:
     return os.path.exists(STARTUP_SHORTCUT)
 
@@ -1766,8 +1797,13 @@ class EzPickApp:
         self.root.configure(bg="#0f1117")
         self.root.geometry("455x750+20+40")
         self.root.minsize(385, 500)
+        self.root.maxsize(540, 920)
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", 0.94)
+        disable_window_maximize(self.root)
+        # Guard against F11 / OS zoom shortcuts
+        self.root.bind("<F11>", lambda e: "break")
+        self.root.bind("<Configure>", self._prevent_zoom)
 
         if self.auto_watch_arena and not self._mtga_was_running:
             self.root.withdraw()
@@ -2037,6 +2073,13 @@ class EzPickApp:
         self._update_color_btn_styles()
         self.view_mode.set("AUTO")
         self.refresh_ui()
+
+    def _prevent_zoom(self, _event=None) -> None:
+        try:
+            if self.root.state() == "zoomed":
+                self.root.state("normal")
+        except Exception:
+            pass
 
     def _toggle_pin(self) -> None:
         self.root.attributes("-topmost", self.pinned.get())
