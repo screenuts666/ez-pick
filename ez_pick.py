@@ -2053,8 +2053,8 @@ class EzPickApp:
         top.pack(fill="x")
 
         tk.Label(
-            top, text=f"⚡ {APP_NAME}", bg="#161925", fg="#f5c542",
-            font=("Segoe UI", 11, "bold")
+            top, text=f"⚡ {APP_NAME} v{APP_VERSION}", bg="#161925", fg="#f5c542",
+            font=("Segoe UI", 10, "bold")
         ).pack(side="left")
 
         self.lbl_status = tk.Label(
