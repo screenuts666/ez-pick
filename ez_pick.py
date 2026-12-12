@@ -1253,6 +1253,7 @@ class LogWatcher:
         self._draft_completed: bool = False
         self._expect_draft_json_next: bool = False
 
+        self.match_active: bool = False
         self.match_event: str = ""
         self.my_seat: Optional[int] = None
         self.players: Dict[int, str] = {}
@@ -1261,16 +1262,43 @@ class LogWatcher:
         self.zones: Dict[int, Dict[str, Any]] = {}
         self.objects: Dict[int, Dict[str, Any]] = {}
         self.opp_seen_grpids: Dict[int, int] = {}
-        self.my_seen_instances: Set[int] = set()
+
+    def clear_match_state(self) -> None:
+        self.match_active = False
+        self.match_event = ""
+        self.my_seat = None
+        self.players.clear()
+        self.turn_info.clear()
+        self.player_life.clear()
+        self.zones.clear()
+        self.objects.clear()
+        self.opp_seen_grpids.clear()
+        if self.active_mode == "MATCH":
+            self.active_mode = "DRAFT" if self.draft_pack else "IDLE"
+
+    def clear_draft_state(self) -> None:
+        self.is_test_mode = False
+        self.draft_event = ""
+        self.draft_pack = []
+        self.draft_picked = []
+        self.draft_pack_num = 0
+        self.draft_pick_num = 0
+        self._draft_id = ""
+        self._last_draft_sig = ()
+        self._draft_completed = False
+        if self.active_mode == "DRAFT":
+            self.active_mode = "MATCH" if self.match_active else "IDLE"
+
+    def reset_all_state(self) -> None:
+        self.clear_match_state()
+        self.clear_draft_state()
+        self.active_mode = "IDLE"
+        self.detailed_logs = None
+        self.version += 1
 
     def clear_test(self) -> None:
         if self.is_test_mode:
-            self.is_test_mode = False
-            self.draft_event = ""
-            self.draft_pack = []
-            self.draft_picked = []
-            self.draft_pack_num = 0
-            self.draft_pick_num = 0
+            self.clear_draft_state()
 
     def poll(self) -> bool:
         if not os.path.exists(self.log_path):
@@ -1279,19 +1307,22 @@ class LogWatcher:
             size = os.path.getsize(self.log_path)
         except OSError:
             return False
-        if size < self.offset:
-            self.offset = 0
-        if size == self.offset:
-            return False
-
         changed = False
+        if size < self.offset:
+            # Arena restarted and truncated Player.log -> wipe all stale session state!
+            self.offset = 0
+            self.reset_all_state()
+            changed = True
+        if size == self.offset:
+            return changed
+
         try:
             with open(self.log_path, "r", encoding="utf-8", errors="ignore") as f:
                 f.seek(self.offset)
                 chunk = f.read()
                 self.offset = f.tell()
         except OSError:
-            return False
+            return changed
 
         for line in chunk.splitlines():
             if self._process_line(line):
@@ -1307,6 +1338,13 @@ class LogWatcher:
         if "DETAILED LOGS: ENABLED" in line:
             self.detailed_logs = True
             return True
+
+        # Match end / DuelScene unload markers (auto-clear finished matches!)
+        if "OnSceneUnloaded for DuelScene" in line or '"new":"MatchCompleted"' in line or "MatchGameRoomStateType_MatchCompleted" in line:
+            if self.match_active or self.players or self.zones:
+                self.clear_match_state()
+                return True
+            return False
 
         if any(h in line for h in ("BotDraft", "PlayerDraft", "DraftStatus", "DraftPick", "Draft.Notify", "EventJoin", "EventGetCourses")):
             self._expect_draft_json_next = True
@@ -1331,16 +1369,22 @@ class LogWatcher:
         if "Client.SceneChange" in line:
             for obj in _extract_json_objects(line):
                 ctx = str(obj.get("context", ""))
+                to_scene = str(obj.get("toSceneName", ""))
                 if ctx and ("Draft" in ctx or "TRK" in ctx):
                     self.last_event_name = ctx
                     if "Emblem" in ctx or "Omniscience" in ctx:
                         self.is_omni_event = True
                     elif "Draft" in ctx:
                         self.is_omni_event = False
-                if obj.get("toSceneName") == "Draft":
+                if to_scene == "Draft":
                     self.clear_test()
+                    self.clear_match_state()
                     self.active_mode = "DRAFT"
                     changed = True
+                elif to_scene in ("Home", "EventLanding", "DeckBuilder", "Store", "Profile"):
+                    if self.match_active or self.players or self.zones:
+                        self.clear_match_state()
+                        changed = True
 
         for root in _extract_json_objects(line):
             for obj in _unwrap_payloads(root):
@@ -1444,23 +1488,50 @@ class LogWatcher:
 
         return changed
 
+    def _recompute_opp_seen(self) -> None:
+        """Counts max simultaneous visible copies per GrpId (never double-counts zone transitions)."""
+        if not self.my_seat:
+            return
+        visible_zones = ("ZoneType_Battlefield", "ZoneType_Graveyard", "ZoneType_Exile", "ZoneType_Stack", "ZoneType_Revealed")
+        cur_counts: Dict[int, int] = {}
+        for z in self.zones.values():
+            if z.get("type") not in visible_zones:
+                continue
+            for oid in z.get("objectInstanceIds", []):
+                obj = self.objects.get(oid)
+                if not obj:
+                    continue
+                grp = obj.get("grpId")
+                owner = obj.get("ownerSeatId")
+                if not grp or not owner or int(owner) == self.my_seat:
+                    continue
+                if obj.get("type") in ("GameObjectType_Card", "GameObjectType_SplitCard"):
+                    g = int(grp)
+                    cur_counts[g] = cur_counts.get(g, 0) + 1
+        for g, cnt in cur_counts.items():
+            if cnt > self.opp_seen_grpids.get(g, 0):
+                self.opp_seen_grpids[g] = cnt
+
     def _handle_match_obj(self, obj: Dict[str, Any]) -> bool:
         changed = False
         if "matchGameRoomStateChangedEvent" in obj:
             info = obj["matchGameRoomStateChangedEvent"].get("gameRoomInfo", {})
+            state_type = str(info.get("stateType", ""))
+            if "MatchCompleted" in state_type or "Invalid" in state_type:
+                self.clear_match_state()
+                return True
             cfg = info.get("gameRoomConfig", {})
+            if "Playing" in state_type:
+                self.clear_match_state()
+                self.match_active = True
+                self.active_mode = "MATCH"
+                changed = True
             for p in cfg.get("reservedPlayers", []):
                 sid = p.get("systemSeatId")
                 if sid:
                     self.players[int(sid)] = p.get("playerName", f"Seat {sid}")
                 if p.get("eventId"):
                     self.match_event = p["eventId"]
-            state_type = info.get("stateType", "")
-            if "Playing" in state_type:
-                self.opp_seen_grpids.clear()
-                self.my_seen_instances.clear()
-                self.active_mode = "MATCH"
-                changed = True
 
         if "greToClientEvent" in obj:
             self.detailed_logs = True
@@ -1470,6 +1541,10 @@ class LogWatcher:
                     self.my_seat = int(msg["systemSeatIds"][0])
                 if mtype == "GREMessageType_GameStateMessage":
                     gsm = msg.get("gameStateMessage", {})
+                    mstate = str(gsm.get("gameInfo", {}).get("matchState", ""))
+                    if "MatchComplete" in mstate:
+                        self.clear_match_state()
+                        return True
                     if gsm.get("type") == "GameStateType_Full":
                         self.zones.clear()
                         self.objects.clear()
@@ -1487,13 +1562,8 @@ class LogWatcher:
                     for go in gsm.get("gameObjects", []):
                         oid = int(go["instanceId"])
                         self.objects[oid] = go
-                        grp = go.get("grpId")
-                        owner = go.get("ownerSeatId")
-                        if grp and owner and self.my_seat:
-                            if int(owner) != self.my_seat and oid not in self.my_seen_instances:
-                                if go.get("type") in ("GameObjectType_Card", "GameObjectType_SplitCard"):
-                                    self.my_seen_instances.add(oid)
-                                    self.opp_seen_grpids[int(grp)] = self.opp_seen_grpids.get(int(grp), 0) + 1
+                    self._recompute_opp_seen()
+                    self.match_active = True
                     self.active_mode = "MATCH"
                     changed = True
 
@@ -1542,27 +1612,33 @@ class EzPickApp:
 
         self.stats.load_set_async("TRK", callback=lambda: self.root.after(0, self.refresh_ui))
         self.watcher.poll()
+        # Never show stale match data if MTGA isn't even running right now
+        if not is_mtga_running():
+            self.watcher.clear_match_state()
         self.refresh_ui()
         self.root.after(150, self._tick)
-        if self.auto_watch_arena:
-            self.root.after(1500, self._check_arena_presence)
+        self.root.after(1500, self._check_arena_presence)
 
     def _check_arena_presence(self) -> None:
         running = is_mtga_running()
-        if running and not self._window_visible:
-            # Arena just launched! Re-check DB if needed & pop up ez-pick
+        if running and not self._mtga_was_running:
             if not self.db.cards:
                 self.db = CardDatabase()
                 self.scorer = DraftScorer(self.db, self.stats)
-            self.root.deiconify()
-            self.root.lift()
-            self.root.attributes("-topmost", self.pinned.get())
-            self._window_visible = True
+            if self.auto_watch_arena and not self._window_visible:
+                self.root.deiconify()
+                self.root.lift()
+                self.root.attributes("-topmost", self.pinned.get())
+                self._window_visible = True
             self.refresh_ui()
-        elif not running and self._window_visible:
-            # Arena closed -> drop back to silent standby
-            self.root.withdraw()
-            self._window_visible = False
+        elif not running and self._mtga_was_running:
+            # Arena closed -> wipe stale match data immediately
+            self.watcher.clear_match_state()
+            if self.auto_watch_arena and self._window_visible:
+                self.root.withdraw()
+                self._window_visible = False
+            else:
+                self.refresh_ui()
         self._mtga_was_running = running
         self.root.after(2000, self._check_arena_presence)
 
@@ -1647,6 +1723,12 @@ class EzPickApp:
             )
             b.pack(side="left", padx=1)
             self.color_btns[c] = b
+
+        tk.Button(
+            strat, text="🧹", command=self._manual_clear,
+            bg="#262c3d", fg="#f87171", activebackground="#334155",
+            activeforeground="#ffffff", font=("Segoe UI", 8, "bold"), bd=0, padx=5, pady=1, cursor="hand2"
+        ).pack(side="right", padx=(3, 0))
 
         tk.Button(
             strat, text="🧪 Test", command=self._simulate_trk_pack,
@@ -1736,6 +1818,14 @@ class EzPickApp:
             font=("Segoe UI", 7), anchor="w"
         )
         self.lbl_17l.pack(fill="x", pady=(4, 0))
+
+    def _manual_clear(self) -> None:
+        self.watcher.clear_match_state()
+        self.watcher.clear_draft_state()
+        self.locked_colors.clear()
+        self._update_color_btn_styles()
+        self.view_mode.set("AUTO")
+        self.refresh_ui()
 
     def _toggle_pin(self) -> None:
         self.root.attributes("-topmost", self.pinned.get())
@@ -2133,6 +2223,13 @@ class EzPickApp:
     def _render_match(self) -> None:
         self._clear_list()
         w = self.watcher
+        if not w.match_active or not w.players:
+            mtga_txt = "MTGA aperto" if is_mtga_running() else "MTGA chiuso"
+            self.lbl_headline.config(text=f"⚔️ Nessuna partita in corso ({mtga_txt})")
+            self.lbl_strategy.config(text="I log vecchi vengono puliti in automatico a fine partita.")
+            self.lbl_sub.config(text="Appena entri in un match su MTGA apparirà qui in tempo reale.")
+            return
+
         my_seat = w.my_seat
         opp_seat = 2 if my_seat == 1 else (1 if my_seat == 2 else None)
         my_name = w.players.get(my_seat, "Tu") if my_seat else "Tu"
@@ -2180,23 +2277,41 @@ class EzPickApp:
         def section(title: str, fg: str = "#93c5fd"):
             tk.Label(self.list_frame, text=title, bg="#181c29", fg=fg, font=("Segoe UI", 8, "bold"), anchor="w", padx=8, pady=3).pack(fill="x", pady=(6, 2))
 
-        def card_row(c: CardInfo, suffix: str = ""):
+        def card_row(c: CardInfo, suffix: str = "", prefix: str = ""):
             r = tk.Frame(self.list_frame, bg="#151823", pady=2, padx=8)
             r.pack(fill="x", padx=6, pady=1)
+            if prefix:
+                tk.Label(r, text=prefix, bg="#151823", fg="#f5c542", font=("Segoe UI", 8, "bold"), width=3).pack(side="left")
             ck = c.color_key
             tk.Label(r, text=c.color_str[:2], bg=MANA_BG[ck], fg=MANA_FG[ck], font=("Segoe UI", 7, "bold"), width=3).pack(side="left", padx=(0, 6))
             tk.Label(r, text=self._card_display_name(c), bg="#151823", fg="#e2e8f0", font=("Segoe UI", 8)).pack(side="left")
             tk.Label(r, text=suffix or c.mana_cost, bg="#151823", fg="#94a3b8", font=("Segoe UI", 8)).pack(side="right")
 
+        def group_bf(items: List[Tuple[CardInfo, bool, str]]) -> List[Tuple[CardInfo, int, int, str]]:
+            grouped: Dict[Tuple[str, str], List[Any]] = {}
+            for c, tap, pt in items:
+                key = (c.name_en, pt)
+                if key not in grouped:
+                    grouped[key] = [c, 0, 0, pt]
+                grouped[key][1] += 1
+                if tap:
+                    grouped[key][2] += 1
+            return [(v[0], v[1], v[2], v[3]) for v in grouped.values()]
+
         section(f"✋ TUA MANO ({len(my_hand)}) — Grimorio: {lib_count}", "#34d399")
         for c in my_hand:
             card_row(c)
+
         section(f"🛡️ TUO CAMPO ({len(my_bf)})", "#60a5fa")
-        for c, tap, pt in my_bf:
-            card_row(c, f"{pt} {'[TAP]' if tap else ''}".strip())
+        for c, cnt, tap_cnt, pt in group_bf(my_bf):
+            tap_str = f" [{tap_cnt} TAP]" if tap_cnt else ""
+            card_row(c, f"{pt}{tap_str}".strip() or c.mana_cost, prefix=f"{cnt}x" if cnt > 1 else "")
+
         section(f"💀 CAMPO AVVERSARIO ({len(opp_bf)})", "#f87171")
-        for c, tap, pt in opp_bf:
-            card_row(c, f"{pt} {'[TAP]' if tap else ''}".strip())
+        for c, cnt, tap_cnt, pt in group_bf(opp_bf):
+            tap_str = f" [{tap_cnt} TAP]" if tap_cnt else ""
+            card_row(c, f"{pt}{tap_str}".strip() or c.mana_cost, prefix=f"{cnt}x" if cnt > 1 else "")
+
         section(f"👁️ CARTE AVVERSARIO VISTE ({sum(w.opp_seen_grpids.values())})", "#fbbf24")
         for gid, cnt in sorted(w.opp_seen_grpids.items(), key=lambda kv: kv[1], reverse=True):
             c = self.db.get(gid)
