@@ -35,7 +35,7 @@ from tkinter import ttk
 # ---------------------------------------------------------------------------
 
 APP_NAME = "ez-pick"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -50,6 +50,7 @@ if not os.access(DATA_DIR, os.W_OK):
     os.makedirs(DATA_DIR, exist_ok=True)
 
 STATE_EXPORT_PATH = os.path.join(DATA_DIR, "latest_state.json")
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 LOG_PATH = os.path.join(
     os.environ.get("USERPROFILE", ""),
     r"AppData\LocalLow\Wizards Of The Coast\MTGA\Player.log",
@@ -196,6 +197,47 @@ def acquire_single_instance_mutex() -> bool:
         return True
     except Exception:
         return True
+
+
+def load_user_config() -> Dict[str, Any]:
+    defaults: Dict[str, Any] = {
+        "x": 20, "y": 40, "w": 455, "h": 760,
+        "alpha": 94, "italian_names": False, "pinned": True, "view_mode": "AUTO",
+    }
+    try:
+        if os.path.exists(CONFIG_PATH):
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                defaults.update(data)
+    except Exception:
+        pass
+    # Validate coordinates against the full multi-monitor virtual screen
+    try:
+        if sys.platform == "win32":
+            u32 = ctypes.windll.user32
+            vx = u32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
+            vy = u32.GetSystemMetrics(77)   # SM_YVIRTUALSCREEN
+            vw = u32.GetSystemMetrics(78)   # SM_CXVIRTUALSCREEN
+            vh = u32.GetSystemMetrics(79)   # SM_CYVIRTUALSCREEN
+            w = max(385, min(540, int(defaults.get("w", 455))))
+            h = max(500, min(920, int(defaults.get("h", 760))))
+            x = int(defaults.get("x", 20))
+            y = int(defaults.get("y", 40))
+            if x < vx - 40 or x > vx + vw - 80 or y < vy - 20 or y > vy + vh - 80:
+                x, y = 20, 40
+            defaults["x"], defaults["y"], defaults["w"], defaults["h"] = x, y, w, h
+    except Exception:
+        pass
+    return defaults
+
+
+def save_user_config(cfg: Dict[str, Any]) -> None:
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 
 def disable_window_maximize(tk_root: tk.Tk) -> None:
@@ -995,6 +1037,56 @@ class DraftScorer:
             "off_color_bombs": [c.name_en for c in off_color_bombs[:2]],
         }
 
+    def detect_pack_signals(
+        self,
+        pack_ids: List[int],
+        pack_num: int,
+        pick_num: int,
+        omni: bool = False,
+    ) -> Tuple[Dict[str, float], Dict[str, Tuple[str, float, int]], Set[int]]:
+        """
+        Detects open-lane table signals in Pack 1 Picks 4–10 by comparing cards still
+        in the pack against their 17Lands ALSA and standalone base score.
+        Returns: (color_signal_scores, best_signal_card_per_color, signaling_card_grpids)
+        """
+        col_scores: Dict[str, float] = {c: 0.0 for c in "WUBRG"}
+        best_card: Dict[str, Tuple[str, float, int]] = {}
+        signal_gids: Set[int] = set()
+        if omni or pack_num != 1 or pick_num < 4 or pick_num > 10:
+            return col_scores, best_card, signal_gids
+
+        for gid in pack_ids:
+            card = self.db.get(gid)
+            if card.is_land or not card.colors:
+                continue
+            rating = self.stats.lookup(card)
+            base, _, _ = self.base_score(card, rating, omni=False)
+            alsa = rating.alsa if (rating and rating.alsa is not None) else None
+
+            # How unexpectedly late is this card?
+            strength = 0.0
+            if alsa is not None and alsa <= 5.2 and (pick_num - alsa) >= 1.25 and base >= 58.0:
+                strength = (pick_num - alsa) * 0.75 + max(0.0, (base - 58.0) / 14.0)
+            elif base >= 70.0 and pick_num >= 4:
+                strength = 1.4 + (base - 70.0) / 10.0
+            elif base >= 64.0 and pick_num >= 6:
+                strength = 1.1 + (base - 64.0) / 12.0
+
+            if strength <= 0.0:
+                continue
+
+            # Monocolor cards are much cleaner signals than gold cards
+            mult = 1.0 if len(card.colors) == 1 else 0.38
+            signal_gids.add(gid)
+            for col in card.colors:
+                s_val = strength * mult
+                col_scores[col] += s_val
+                prev = best_card.get(col)
+                if prev is None or s_val > prev[1]:
+                    best_card[col] = (card.name_en, alsa if alsa is not None else 0.0, pick_num)
+
+        return col_scores, best_card, signal_gids
+
     def score_pack(
         self,
         pack_ids: List[int],
@@ -1003,12 +1095,23 @@ class DraftScorer:
         pick_num: int,
         omni: bool = False,
         locked_colors: Optional[List[str]] = None,
+        table_signals: Optional[Dict[str, float]] = None,
     ) -> Tuple[List[ScoredPick], Dict[str, Any]]:
         pool = self.analyze_pool(picked_ids, locked_colors=locked_colors, pack_num=pack_num, pick_num=pick_num)
         n_picked = len(picked_ids)
         top_colors: List[str] = pool["top_colors"]
         arch_keywords: List[str] = pool["arch_keywords"]
         locked = pool["strategy_locked"]
+
+        # Detect live open signals on this pack
+        cur_sig_scores, cur_sig_best, cur_sig_gids = self.detect_pack_signals(pack_ids, pack_num, pick_num, omni=omni)
+        combined_signals = {c: (table_signals.get(c, 0.0) if table_signals else 0.0) for c in "WUBRG"}
+        if not table_signals:
+            for c, v in cur_sig_scores.items():
+                combined_signals[c] += v
+        open_colors = [c for c, v in sorted(combined_signals.items(), key=lambda kv: kv[1], reverse=True) if v >= 1.5][:2]
+        pool["open_colors"] = open_colors
+        pool["pack_signal_best"] = cur_sig_best
 
         if omni:
             commit = 0.0
@@ -1034,6 +1137,13 @@ class DraftScorer:
             curve_bonus = 0.0
             synergy_bonus = 0.0
             role_badge = ""
+
+            # Mark open-table signal cards & give a smart lane-finding boost in Phase 2 (P1P4-P1P9)
+            if not omni and gid in cur_sig_gids:
+                role_badge = "📡 OPEN"
+                reasons.append("Segnale aperto!")
+                if not locked and pack_num == 1 and 4 <= pick_num <= 9:
+                    synergy_bonus += min(4.0, 1.5 + max(combined_signals.get(c, 0.0) for c in card.colors) * 0.6)
 
             if not omni and commit > 0 and top_colors:
                 pips = card.pip_counts()
@@ -1338,6 +1448,8 @@ class LogWatcher:
 
         self.match_active: bool = False
         self.match_event: str = ""
+        self.my_deck_name: str = ""
+        self.my_starting_deck: Dict[int, int] = {}
         self.my_seat: Optional[int] = None
         self.players: Dict[int, str] = {}
         self.turn_info: Dict[str, Any] = {}
@@ -1349,6 +1461,7 @@ class LogWatcher:
     def clear_match_state(self) -> None:
         self.match_active = False
         self.match_event = ""
+        self.my_starting_deck.clear()
         self.my_seat = None
         self.players.clear()
         self.turn_info.clear()
@@ -1358,6 +1471,38 @@ class LogWatcher:
         self.opp_seen_grpids.clear()
         if self.active_mode == "MATCH":
             self.active_mode = "DRAFT" if self.draft_pack else "IDLE"
+
+    def get_remaining_deck(self) -> Tuple[Dict[int, int], int]:
+        """Subtracts all cards owned by my_seat currently outside Library from my_starting_deck."""
+        if not self.my_starting_deck:
+            return {}, 0
+        out_of_lib: Dict[int, int] = {}
+        non_lib_zones = (
+            "ZoneType_Hand", "ZoneType_Battlefield", "ZoneType_Graveyard",
+            "ZoneType_Exile", "ZoneType_Stack", "ZoneType_Command", "ZoneType_Revealed",
+        )
+        for z in self.zones.values():
+            if z.get("type") not in non_lib_zones:
+                continue
+            for oid in z.get("objectInstanceIds", []):
+                obj = self.objects.get(oid)
+                if not obj:
+                    continue
+                grp = obj.get("grpId")
+                owner = obj.get("ownerSeatId")
+                if not grp or not owner or (self.my_seat and int(owner) != self.my_seat):
+                    continue
+                if obj.get("type") in ("GameObjectType_Card", "GameObjectType_SplitCard"):
+                    g = int(grp)
+                    out_of_lib[g] = out_of_lib.get(g, 0) + 1
+        remaining: Dict[int, int] = {}
+        total = 0
+        for g, start_cnt in self.my_starting_deck.items():
+            rem = max(0, start_cnt - out_of_lib.get(g, 0))
+            if rem > 0:
+                remaining[g] = rem
+                total += rem
+        return remaining, total
 
     def clear_draft_state(self) -> None:
         self.is_test_mode = False
@@ -1441,6 +1586,7 @@ class LogWatcher:
             or "SelfPack" in line or "GrpIds" in line or "CardIds" in line
             or "greToClientEvent" in line
             or "matchGameRoomStateChangedEvent" in line
+            or "EventSetDeck" in line or "CourseDeckSummary" in line
             or "SceneChange" in line
         )
         if not interesting:
@@ -1597,6 +1743,16 @@ class LogWatcher:
 
     def _handle_match_obj(self, obj: Dict[str, Any]) -> bool:
         changed = False
+        # Capture active deck name from EventSetDeck / CourseDeckSummary
+        if "CourseDeckSummary" in obj and isinstance(obj["CourseDeckSummary"], dict):
+            nm = obj["CourseDeckSummary"].get("Name")
+            if nm and not str(nm).startswith("?=?"):
+                self.my_deck_name = str(nm)
+        elif "Summary" in obj and isinstance(obj["Summary"], dict) and "EventName" in obj:
+            nm = obj["Summary"].get("Name")
+            if nm:
+                self.my_deck_name = str(nm)
+
         if "matchGameRoomStateChangedEvent" in obj:
             info = obj["matchGameRoomStateChangedEvent"].get("gameRoomInfo", {})
             state_type = str(info.get("stateType", ""))
@@ -1622,7 +1778,17 @@ class LogWatcher:
                 mtype = msg.get("type", "")
                 if msg.get("systemSeatIds"):
                     self.my_seat = int(msg["systemSeatIds"][0])
-                if mtype == "GREMessageType_GameStateMessage":
+
+                if mtype == "GREMessageType_ConnectResp":
+                    deck_cards = msg.get("connectResp", {}).get("deckMessage", {}).get("deckCards", [])
+                    if deck_cards:
+                        self.my_starting_deck.clear()
+                        for gid in deck_cards:
+                            g = int(gid)
+                            self.my_starting_deck[g] = self.my_starting_deck.get(g, 0) + 1
+                        changed = True
+
+                elif mtype == "GREMessageType_GameStateMessage":
                     gsm = msg.get("gameStateMessage", {})
                     mstate = str(gsm.get("gameInfo", {}).get("matchState", ""))
                     if "MatchComplete" in mstate:
@@ -1791,30 +1957,39 @@ class EzPickApp:
         self._window_visible = True
         self._mtga_was_running = is_mtga_running()
         self._mtga_absent_streak = 0
+        self._save_cfg_after: Optional[str] = None
+        self.cfg = load_user_config()
 
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} — MTGA Draft Overlay")
         self.root.configure(bg="#0f1117")
-        self.root.geometry("455x750+20+40")
+        self.root.geometry(f"{self.cfg['w']}x{self.cfg['h']}+{self.cfg['x']}+{self.cfg['y']}")
         self.root.minsize(385, 500)
         self.root.maxsize(540, 920)
-        self.root.attributes("-topmost", True)
-        self.root.attributes("-alpha", 0.94)
+        self.root.attributes("-topmost", bool(self.cfg.get("pinned", True)))
+        self.root.attributes("-alpha", max(0.60, min(1.0, float(self.cfg.get("alpha", 94)) / 100.0)))
         disable_window_maximize(self.root)
-        # Guard against F11 / OS zoom shortcuts
+        # Guard against F11 / OS zoom shortcuts + persist window position/size
         self.root.bind("<F11>", lambda e: "break")
-        self.root.bind("<Configure>", self._prevent_zoom)
+        self.root.bind("<Configure>", self._on_window_configure)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         if self.auto_watch_arena and not self._mtga_was_running:
             self.root.withdraw()
             self._window_visible = False
 
-        self.pinned = tk.BooleanVar(value=True)
+        self.pinned = tk.BooleanVar(value=bool(self.cfg.get("pinned", True)))
         self.omni_mode = tk.BooleanVar(value=False)
-        self.italian_names = tk.BooleanVar(value=False)
+        self.italian_names = tk.BooleanVar(value=bool(self.cfg.get("italian_names", False)))
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
-        self.view_mode = tk.StringVar(value="AUTO")
+        saved_mode = str(self.cfg.get("view_mode", "AUTO"))
+        self.view_mode = tk.StringVar(value=saved_mode if saved_mode in ("AUTO", "DRAFT", "POOL", "MAZZO", "MATCH") else "AUTO")
         self.locked_colors: List[str] = []
+
+        # Pack 1 Table Signals accumulator (keyed by pick_num so re-renders never double count)
+        self.p1_signals_by_pick: Dict[int, Dict[str, float]] = {}
+        self.p1_signal_best_card: Dict[str, Tuple[str, float, int]] = {}
+        self._last_signal_draft_key: str = ""
 
         self.db = CardDatabase()
         self.stats = SeventeenLandsClient()
@@ -1897,7 +2072,7 @@ class EzPickApp:
         for txt, var, col, cmd in (
             ("PIN", self.pinned, "#2563eb", self._toggle_pin),
             ("OMNI", self.omni_mode, "#9333ea", self.refresh_ui),
-            ("IT", self.italian_names, "#0f766e", self.refresh_ui),
+            ("IT", self.italian_names, "#0f766e", self._on_lang_toggle),
             ("AUTO-ARENA", self.autostart_var, "#16a34a", self._toggle_autostart),
         ):
             cb = tk.Checkbutton(
@@ -1922,7 +2097,7 @@ class EzPickApp:
         for label, val in (("AUTO", "AUTO"), ("DRAFT", "DRAFT"), ("POOL", "POOL"), ("MAZZO", "MAZZO"), ("MATCH", "MATCH")):
             rb = tk.Radiobutton(
                 nav, text=label, value=val, variable=self.view_mode,
-                command=self.refresh_ui, indicatoron=False,
+                command=self._on_view_change, indicatoron=False,
                 bg="#1e2333", fg="#cbd5e1", selectcolor="#2563eb",
                 activebackground="#2a3147", activeforeground="#ffffff",
                 font=("Segoe UI", 8, "bold"), padx=7, pady=2, bd=0, cursor="hand2"
@@ -1934,9 +2109,9 @@ class EzPickApp:
             nav, from_=60, to=100, orient="horizontal", length=60,
             showvalue=False, bg="#12151f", troughcolor="#262b38",
             highlightthickness=0, sliderrelief="flat", cursor="hand2",
-            command=lambda v: self.root.attributes("-alpha", float(v) / 100.0)
+            command=self._on_alpha_change
         )
-        self.alpha_scale.set(94)
+        self.alpha_scale.set(int(self.cfg.get("alpha", 94)))
         self.alpha_scale.pack(side="right")
         ToolTip(self.alpha_scale, "Opacità finestra: trascina per rendere l'overlay più trasparente (60%) o solido (100%).")
 
@@ -2005,6 +2180,12 @@ class EzPickApp:
         )
         self.lbl_strategy.pack(fill="x", pady=(2, 0))
 
+        self.lbl_signals = tk.Label(
+            self.header_frame, text="", bg="#102530", fg="#38bdf8",
+            font=("Segoe UI", 8, "bold"), anchor="w", justify="left", wraplength=415, padx=6, pady=2
+        )
+        # Packed dynamically only when table signals are detected!
+
         self.lbl_sub = tk.Label(
             self.header_frame, text="", bg="#181c29", fg="#94a3b8",
             font=("Segoe UI", 8), anchor="w"
@@ -2066,23 +2247,70 @@ class EzPickApp:
         )
         self.lbl_17l.pack(fill="x", pady=(4, 0))
 
+    def _persist_config_now(self) -> None:
+        self._save_cfg_after = None
+        try:
+            if self._window_visible and self.root.state() == "normal":
+                self.cfg["x"] = self.root.winfo_x()
+                self.cfg["y"] = self.root.winfo_y()
+                self.cfg["w"] = self.root.winfo_width()
+                self.cfg["h"] = self.root.winfo_height()
+            self.cfg["alpha"] = int(self.alpha_scale.get())
+            self.cfg["italian_names"] = bool(self.italian_names.get())
+            self.cfg["pinned"] = bool(self.pinned.get())
+            self.cfg["view_mode"] = str(self.view_mode.get())
+            save_user_config(self.cfg)
+        except Exception:
+            pass
+
+    def _schedule_config_save(self) -> None:
+        if self._save_cfg_after:
+            try:
+                self.root.after_cancel(self._save_cfg_after)
+            except Exception:
+                pass
+        self._save_cfg_after = self.root.after(450, self._persist_config_now)
+
+    def _on_window_configure(self, event=None) -> None:
+        try:
+            if self.root.state() == "zoomed":
+                self.root.state("normal")
+                return
+            if event is not None and event.widget is self.root and self._window_visible:
+                self._schedule_config_save()
+        except Exception:
+            pass
+
+    def _on_close(self) -> None:
+        self._persist_config_now()
+        self.root.destroy()
+
+    def _on_alpha_change(self, val: str) -> None:
+        self.root.attributes("-alpha", float(val) / 100.0)
+        self._schedule_config_save()
+
+    def _on_lang_toggle(self) -> None:
+        self._persist_config_now()
+        self.refresh_ui()
+
+    def _on_view_change(self) -> None:
+        self._persist_config_now()
+        self.refresh_ui()
+
     def _manual_clear(self) -> None:
         self.watcher.clear_match_state()
         self.watcher.clear_draft_state()
         self.locked_colors.clear()
+        self.p1_signals_by_pick.clear()
+        self.p1_signal_best_card.clear()
         self._update_color_btn_styles()
         self.view_mode.set("AUTO")
+        self._persist_config_now()
         self.refresh_ui()
-
-    def _prevent_zoom(self, _event=None) -> None:
-        try:
-            if self.root.state() == "zoomed":
-                self.root.state("normal")
-        except Exception:
-            pass
 
     def _toggle_pin(self) -> None:
         self.root.attributes("-topmost", self.pinned.get())
+        self._persist_config_now()
 
     def _toggle_autostart(self) -> None:
         desired = self.autostart_var.get()
@@ -2141,6 +2369,8 @@ class EzPickApp:
         self.watcher.draft_pack_num = 1
         self.watcher.draft_pick_num = 1
         self.watcher.draft_picked = []
+        self.p1_signals_by_pick.clear()
+        self.p1_signal_best_card.clear()
         self.watcher.draft_pack = self._make_random_trk_pack(14)
         self.view_mode.set("DRAFT")
         self.refresh_ui()
@@ -2313,23 +2543,49 @@ class EzPickApp:
         else:
             self._render_match()
 
+    def _hide_signals_bar(self) -> None:
+        if self.lbl_signals.winfo_ismapped():
+            self.lbl_signals.pack_forget()
+
     def _render_draft(self) -> None:
         self._clear_list()
         pack = self.watcher.draft_pack
         picked = self.watcher.draft_picked
 
         if not pack:
+            self._hide_signals_bar()
             self.lbl_headline.config(text=f"🎯 {APP_NAME} pronto per il Draft!")
             self.lbl_strategy.config(text="Appena apri Pack 1 su MTGA apparirà qui in <30ms (nessun draft attivo ora).")
             self.lbl_sub.config(text="Usa '🧪 Test' per simulare un draft o 'MATCH' per vedere la partita live.")
             return
 
+        pnum = self.watcher.draft_pack_num or 1
+        knum = self.watcher.draft_pick_num or 1
+        draft_key = f"{self.watcher.draft_event}|{self.watcher._draft_id}|{self.watcher.is_test_mode}"
+        if draft_key != self._last_signal_draft_key or (pnum == 1 and knum == 1):
+            self._last_signal_draft_key = draft_key
+            self.p1_signals_by_pick.clear()
+            self.p1_signal_best_card.clear()
+
+        # Accumulate Pack 1 Picks 4-10 open-color table signals
+        if not self.omni_mode.get() and pnum == 1 and 4 <= knum <= 10:
+            cur_sig, cur_best, _ = self.scorer.detect_pack_signals(pack, pnum, knum, omni=False)
+            self.p1_signals_by_pick[knum] = cur_sig
+            for col, info in cur_best.items():
+                prev = self.p1_signal_best_card.get(col)
+                if prev is None or (info[1] > 0 and (prev[1] == 0 or info[1] < prev[1])):
+                    self.p1_signal_best_card[col] = info
+
+        total_signals: Dict[str, float] = {c: 0.0 for c in "WUBRG"}
+        for sig_map in self.p1_signals_by_pick.values():
+            for col, val in sig_map.items():
+                total_signals[col] += val
+
         scored, pool = self.scorer.score_pack(
-            pack, picked,
-            self.watcher.draft_pack_num or 1,
-            self.watcher.draft_pick_num or 1,
+            pack, picked, pnum, knum,
             omni=self.omni_mode.get(),
             locked_colors=self.locked_colors or None,
+            table_signals=total_signals,
         )
         self.current_scored = scored
         self.current_pool = pool
@@ -2338,7 +2594,7 @@ class EzPickApp:
         test_prefix = "🧪 [TEST] " if self.watcher.is_test_mode else ""
         omni_tag = " [OMNISCIENCE]" if self.omni_mode.get() else ""
         self.lbl_headline.config(
-            text=f"{test_prefix}Pack {self.watcher.draft_pack_num} · Pick {self.watcher.draft_pick_num} ({len(pack)} carte){omni_tag}"
+            text=f"{test_prefix}Pack {pnum} · Pick {knum} ({len(pack)} carte){omni_tag}"
         )
 
         cols_str = "".join(pool["top_colors"]) if pool["top_colors"] else "Aperto"
@@ -2347,6 +2603,24 @@ class EzPickApp:
         self.lbl_strategy.config(
             text=f"🧭 {pool['phase_label']} | {cols_str}{arch}{needs_str}"
         )
+
+        # Show Table Signals Banner during Pack 1 (P4+) and early Pack 2
+        sig_ranked = [(col, val) for col, val in sorted(total_signals.items(), key=lambda kv: kv[1], reverse=True) if val >= 1.5]
+        if sig_ranked and not self.omni_mode.get() and pnum <= 2:
+            sig_parts = []
+            for col, val in sig_ranked[:2]:
+                best = self.p1_signal_best_card.get(col)
+                if best and best[1] > 0:
+                    sig_parts.append(f"{COLOR_ITALIAN[col]} aperto! ({best[0]}, ALSA {best[1]:.1f} al P1P{best[2]})")
+                elif best:
+                    sig_parts.append(f"{COLOR_ITALIAN[col]} aperto! ({best[0]} al P1P{best[2]})")
+                else:
+                    sig_parts.append(f"{COLOR_ITALIAN[col]} aperto")
+            self.lbl_signals.config(text="📡 SEGNALI TAVOLO: " + " · ".join(sig_parts))
+            if not self.lbl_signals.winfo_ismapped():
+                self.lbl_signals.pack(fill="x", pady=(3, 1), before=self.lbl_sub)
+        else:
+            self._hide_signals_bar()
 
         c = pool["curve"]
         self.lbl_sub.config(
@@ -2432,6 +2706,7 @@ class EzPickApp:
 
     def _render_pool(self) -> None:
         self._clear_list()
+        self._hide_signals_bar()
         picked = self.watcher.draft_picked
         pool = self.scorer.analyze_pool(picked, locked_colors=self.locked_colors or None)
         test_prefix = "🧪 [TEST] " if self.watcher.is_test_mode else ""
@@ -2466,6 +2741,7 @@ class EzPickApp:
 
     def _render_deck(self) -> None:
         self._clear_list()
+        self._hide_signals_bar()
         picked = self.watcher.draft_picked
         if not picked:
             self.lbl_headline.config(text=f"🃏 {APP_NAME} Auto-Deckbuilder (40 carte)")
@@ -2515,12 +2791,13 @@ class EzPickApp:
 
     def _render_match(self) -> None:
         self._clear_list()
+        self._hide_signals_bar()
         w = self.watcher
         if not w.match_active or not w.players:
             mtga_txt = "MTGA aperto" if is_mtga_running() else "MTGA chiuso"
             self.lbl_headline.config(text=f"⚔️ Nessuna partita in corso ({mtga_txt})")
-            self.lbl_strategy.config(text="I log vecchi vengono puliti in automatico a fine partita.")
-            self.lbl_sub.config(text="Appena entri in un match su MTGA apparirà qui in tempo reale.")
+            self.lbl_strategy.config(text="Deck Tracker pronto: appena inizia una partita mostra il tuo grimorio rimasto e le % di pescata.")
+            self.lbl_sub.config(text="I log vecchi vengono puliti in automatico a fine partita.")
             return
 
         my_seat = w.my_seat
@@ -2535,8 +2812,35 @@ class EzPickApp:
         whose = "TUO TURNO" if active_sid == my_seat else ("TURNO OPP" if active_sid else "")
 
         self.lbl_headline.config(text=f"⚔️ {my_name} ({my_life}♥) vs {opp_name} ({opp_life}♥)")
-        self.lbl_strategy.config(text=f"Turno {turn_n} · {phase} · {whose}")
-        self.lbl_sub.config(text=f"Evento: {w.match_event or 'Match'}")
+        deck_tag = f" · {w.my_deck_name}" if w.my_deck_name else ""
+        self.lbl_strategy.config(text=f"Turno {turn_n} · {phase} · {whose}{deck_tag}")
+
+        # Remaining Deck + Live Next-Draw Probabilities
+        rem_deck, rem_total = w.get_remaining_deck()
+        lands_left = 0
+        crea_left = 0
+        rem_left = 0
+        other_left = 0
+        for gid, cnt in rem_deck.items():
+            card = self.db.get(gid)
+            if card.is_land:
+                lands_left += cnt
+            elif card.is_creature:
+                crea_left += cnt
+            else:
+                other_left += cnt
+            if self.scorer.is_removal(card):
+                rem_left += cnt
+
+        if rem_total > 0:
+            p_land = lands_left / rem_total * 100.0
+            p_crea = crea_left / rem_total * 100.0
+            p_rem = rem_left / rem_total * 100.0
+            self.lbl_sub.config(
+                text=f"🎲 Prossima pescata ({rem_total} carte): Terra {p_land:.0f}% ({lands_left}) · Creatura {p_crea:.0f}% ({crea_left}) · Rimozione {p_rem:.0f}% ({rem_left})"
+            )
+        else:
+            self.lbl_sub.config(text=f"Evento: {w.match_event or 'Match'}")
 
         my_hand: List[CardInfo] = []
         my_bf: List[Tuple[CardInfo, bool, str]] = []
@@ -2592,9 +2896,31 @@ class EzPickApp:
                     grouped[key][2] += 1
             return [(v[0], v[1], v[2], v[3]) for v in grouped.values()]
 
-        section(f"✋ TUA MANO ({len(my_hand)}) — Grimorio: {lib_count}", "#34d399")
+        # Visual Draw Probability Pill Strip right at top of Match tab
+        if rem_total > 0:
+            prob_bar = tk.Frame(self.list_frame, bg="#121722", pady=4, padx=6)
+            prob_bar.pack(fill="x", padx=6, pady=(5, 2))
+            for label, cnt, fg_col, tip in (
+                (f"🌍 Terra {lands_left/rem_total*100:.0f}%", lands_left, "#fbbf24", f"{lands_left} terre rimaste su {rem_total} carte nel grimorio."),
+                (f"⚔️ Cr {crea_left/rem_total*100:.0f}%", crea_left, "#34d399", f"{crea_left} creature rimaste su {rem_total} carte nel grimorio."),
+                (f"🎯 Rim {rem_left/rem_total*100:.0f}%", rem_left, "#f87171", f"{rem_left} rimozioni rimaste su {rem_total} carte nel grimorio."),
+                (f"✨ Altro {other_left/rem_total*100:.0f}%", other_left, "#93c5fd", f"{other_left} magie non-creatura rimaste nel grimorio."),
+            ):
+                pill = tk.Label(prob_bar, text=label, bg="#1b2233", fg=fg_col, font=("Segoe UI", 7, "bold"), padx=6, pady=2)
+                pill.pack(side="left", padx=2)
+                ToolTip(pill, tip)
+
+        section(f"✋ TUA MANO ({len(my_hand)}) — Grimorio: {lib_count or rem_total}", "#34d399")
         for c in my_hand:
             card_row(c)
+
+        if rem_deck:
+            section(f"📚 GRIMORIO RIMASTO ({rem_total} carte · % prossima pescata)", "#38bdf8")
+            rem_items = [(self.db.get(gid), cnt) for gid, cnt in rem_deck.items()]
+            rem_items.sort(key=lambda x: (x[0].is_land, x[0].cmc, x[0].name_en))
+            for c, cnt in rem_items:
+                pct = cnt / rem_total * 100.0
+                card_row(c, f"{pct:4.1f}%  {c.mana_cost}".strip(), prefix=f"{cnt}x")
 
         section(f"🛡️ TUO CAMPO ({len(my_bf)})", "#60a5fa")
         for c, cnt, tap_cnt, pt in group_bf(my_bf):
