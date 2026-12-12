@@ -1623,6 +1623,134 @@ class LogWatcher:
 
 
 # ---------------------------------------------------------------------------
+# Dark-Themed Timed ToolTip (550ms show delay, 5.5s auto-hide, screen-clamped)
+# ---------------------------------------------------------------------------
+
+class ToolTip:
+    _active_instance: Optional["ToolTip"] = None
+
+    def __init__(
+        self,
+        widget: tk.Widget,
+        text: str,
+        delay_ms: int = 550,
+        timeout_ms: int = 5500,
+    ) -> None:
+        self.widget = widget
+        self.text = text
+        self.delay_ms = delay_ms
+        self.timeout_ms = timeout_ms
+        self._after_show: Optional[str] = None
+        self._after_hide: Optional[str] = None
+        self._tip_win: Optional[tk.Toplevel] = None
+        self._bind_widget(widget)
+
+    def _bind_widget(self, w: tk.Widget) -> None:
+        w.bind("<Enter>", self._on_enter, add="+")
+        w.bind("<Leave>", self._on_leave, add="+")
+        w.bind("<ButtonPress>", self._on_leave, add="+")
+        w.bind("<Destroy>", self._on_leave, add="+")
+
+    def attach_children(self) -> None:
+        """Bind hover events on child widgets too (useful for multi-label clickable rows)."""
+        def _walk(w: tk.Widget) -> None:
+            for ch in w.winfo_children():
+                self._bind_widget(ch)
+                _walk(ch)
+        _walk(self.widget)
+
+    def _cancel_timers(self) -> None:
+        if self._after_show:
+            try:
+                self.widget.after_cancel(self._after_show)
+            except Exception:
+                pass
+            self._after_show = None
+        if self._after_hide:
+            try:
+                self.widget.after_cancel(self._after_hide)
+            except Exception:
+                pass
+            self._after_hide = None
+
+    def _on_enter(self, _event=None) -> None:
+        self._cancel_timers()
+        if self._tip_win is not None:
+            return
+        try:
+            self._after_show = self.widget.after(self.delay_ms, self._show)
+        except Exception:
+            pass
+
+    def _on_leave(self, _event=None) -> None:
+        self._cancel_timers()
+        self.hide()
+
+    def _show(self) -> None:
+        self._after_show = None
+        try:
+            if not self.widget.winfo_exists():
+                return
+            # Hide any other open tooltip first
+            if ToolTip._active_instance and ToolTip._active_instance is not self:
+                ToolTip._active_instance.hide()
+
+            tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            tw.attributes("-topmost", True)
+            tw.configure(bg="#f5c542", padx=1, pady=1)
+
+            lbl = tk.Label(
+                tw,
+                text=self.text,
+                bg="#1a2030",
+                fg="#f1f5f9",
+                font=("Segoe UI", 8),
+                justify="left",
+                wraplength=270,
+                padx=8,
+                pady=5,
+            )
+            lbl.pack()
+
+            tw.update_idletasks()
+            tw_w = tw.winfo_reqwidth()
+            tw_h = tw.winfo_reqheight()
+            scr_w = tw.winfo_screenwidth()
+            scr_h = tw.winfo_screenheight()
+
+            px = self.widget.winfo_pointerx() + 12
+            py = self.widget.winfo_pointery() + 18
+            if px + tw_w > scr_w - 8:
+                px = max(8, scr_w - tw_w - 8)
+            if py + tw_h > scr_h - 8:
+                py = max(8, self.widget.winfo_pointery() - tw_h - 10)
+            tw.wm_geometry(f"+{px}+{py}")
+
+            self._tip_win = tw
+            ToolTip._active_instance = self
+            self._after_hide = self.widget.after(self.timeout_ms, self.hide)
+        except Exception:
+            self.hide()
+
+    def hide(self) -> None:
+        self._cancel_timers()
+        if self._tip_win is not None:
+            try:
+                self._tip_win.destroy()
+            except Exception:
+                pass
+            self._tip_win = None
+        if ToolTip._active_instance is self:
+            ToolTip._active_instance = None
+
+    @classmethod
+    def hide_active(cls) -> None:
+        if cls._active_instance is not None:
+            cls._active_instance.hide()
+
+
+# ---------------------------------------------------------------------------
 # ez-pick Overlay GUI (Always-On-Top Strategic HUD + Auto-Arena Standby)
 # ---------------------------------------------------------------------------
 
@@ -1724,39 +1852,57 @@ class EzPickApp:
         )
         self.lbl_status.pack(side="left", padx=(6, 0))
 
+        top_tips = {
+            "PIN": "Sempre in primo piano: mantiene ez-pick sopra la finestra di MTG Arena.",
+            "OMNI": "Modalità Omniscience Draft: magie dalla mano gratis (premia peschini, counter e bombe enormi; terre voto F).",
+            "IT": "Lingua carte: alterna nomi e testi tra Italiano e Inglese dal database locale di Arena.",
+            "AUTO-ARENA": "Avvio automatico con Arena: parte in silenzio con Windows, appare appena apri MTGA e si nasconde quando lo chiudi.",
+        }
         for txt, var, col, cmd in (
             ("PIN", self.pinned, "#2563eb", self._toggle_pin),
             ("OMNI", self.omni_mode, "#9333ea", self.refresh_ui),
             ("IT", self.italian_names, "#0f766e", self.refresh_ui),
             ("AUTO-ARENA", self.autostart_var, "#16a34a", self._toggle_autostart),
         ):
-            tk.Checkbutton(
+            cb = tk.Checkbutton(
                 top, text=txt, variable=var, command=cmd,
                 bg="#161925", fg="#e2e8f0", selectcolor=col,
                 activebackground="#161925", activeforeground="#ffffff",
                 font=("Segoe UI", 7, "bold"), indicatoron=False, padx=5, pady=2, bd=0, cursor="hand2"
-            ).pack(side="right", padx=2)
+            )
+            cb.pack(side="right", padx=2)
+            ToolTip(cb, top_tips[txt])
 
         # --- Nav Tabs + Opacity ---
         nav = tk.Frame(self.root, bg="#12151f", pady=4, padx=8)
         nav.pack(fill="x")
+        nav_tips = {
+            "AUTO": "Modalità automatica: passa da sola tra DRAFT (quando apri una bustina) e MATCH (quando inizi una partita).",
+            "DRAFT": "Classifica live della bustina attuale: combina dati 17Lands, colori del mazzo, curva di mana e sinergie.",
+            "POOL": "Tutte le carte che hai già scelto nel draft attuale, ordinate per costo con conteggio creature e rimozioni.",
+            "MAZZO": "Auto-Deckbuilder da 40 carte: calcola le 23 magie migliori + 17 terre base proporzionate + i tagli sideboard.",
+            "MATCH": "Tracker partita in tempo reale: tua mano, campo raggruppato e carte rivelate dell'avversario.",
+        }
         for label, val in (("AUTO", "AUTO"), ("DRAFT", "DRAFT"), ("POOL", "POOL"), ("MAZZO", "MAZZO"), ("MATCH", "MATCH")):
-            tk.Radiobutton(
+            rb = tk.Radiobutton(
                 nav, text=label, value=val, variable=self.view_mode,
                 command=self.refresh_ui, indicatoron=False,
                 bg="#1e2333", fg="#cbd5e1", selectcolor="#2563eb",
                 activebackground="#2a3147", activeforeground="#ffffff",
                 font=("Segoe UI", 8, "bold"), padx=7, pady=2, bd=0, cursor="hand2"
-            ).pack(side="left", padx=(0, 3))
+            )
+            rb.pack(side="left", padx=(0, 3))
+            ToolTip(rb, nav_tips[val])
 
         self.alpha_scale = tk.Scale(
             nav, from_=60, to=100, orient="horizontal", length=60,
             showvalue=False, bg="#12151f", troughcolor="#262b38",
-            highlightthickness=0, sliderrelief="flat",
+            highlightthickness=0, sliderrelief="flat", cursor="hand2",
             command=lambda v: self.root.attributes("-alpha", float(v) / 100.0)
         )
         self.alpha_scale.set(94)
         self.alpha_scale.pack(side="right")
+        ToolTip(self.alpha_scale, "Opacità finestra: trascina per rendere l'overlay più trasparente (60%) o solido (100%).")
 
         # --- Strategy Lock Bar ---
         strat = tk.Frame(self.root, bg="#141824", pady=4, padx=8)
@@ -1772,6 +1918,7 @@ class EzPickApp:
             bd=0, padx=6, pady=1, cursor="hand2"
         )
         self.btn_auto_col.pack(side="left", padx=(0, 4))
+        ToolTip(self.btn_auto_col, "Strategia colori automatica: sceglie i tuoi 2 colori migliori e l'archetipo in base al pool già draftato.")
 
         for c in "WUBRG":
             b = tk.Button(
@@ -1781,24 +1928,30 @@ class EzPickApp:
             )
             b.pack(side="left", padx=1)
             self.color_btns[c] = b
+            ToolTip(b, f"Blocca/sblocca {COLOR_ITALIAN[c]} ({c}) nella strategia (max 2 colori): ricalcola subito tutti i pick su quel piano.")
 
-        tk.Button(
+        btn_clear = tk.Button(
             strat, text="🧹", command=self._manual_clear,
             bg="#262c3d", fg="#f87171", activebackground="#334155",
             activeforeground="#ffffff", font=("Segoe UI", 8, "bold"), bd=0, padx=5, pady=1, cursor="hand2"
-        ).pack(side="right", padx=(3, 0))
+        )
+        btn_clear.pack(side="right", padx=(3, 0))
+        ToolTip(btn_clear, "Pulisci tutto: azzera subito dati di match, simulazione test e blocchi colore.")
 
-        tk.Button(
+        btn_test = tk.Button(
             strat, text="🧪 Test", command=self._simulate_trk_pack,
             bg="#262c3d", fg="#93c5fd", activebackground="#334155",
             activeforeground="#ffffff", font=("Segoe UI", 7, "bold"), bd=0, padx=6, pady=2, cursor="hand2"
-        ).pack(side="right", padx=(3, 0))
+        )
+        btn_test.pack(side="right", padx=(3, 0))
+        ToolTip(btn_test, "Simula una bustina di Star Trek (TRK) a costo zero per testare classifica e strategia prima di entrare in draft.")
 
         self.btn_sim_pick = tk.Button(
             strat, text="▶ Pick #1", command=self._simulate_take_top,
             bg="#1e3a2f", fg="#34d399", activebackground="#14532d",
             activeforeground="#ffffff", font=("Segoe UI", 7, "bold"), bd=0, padx=6, pady=2, cursor="hand2"
         )
+        ToolTip(self.btn_sim_pick, "Modalità Test: simula di scegliere la carta #1 e passa alla bustina successiva per vedere evolvere la strategia.")
 
         # --- Headline + Strategic Plan Banner ---
         self.header_frame = tk.Frame(self.root, bg="#181c29", pady=5, padx=10)
@@ -1846,7 +1999,7 @@ class EzPickApp:
         self.scrollbar.pack(side="right", fill="y")
         self.canvas.bind_all(
             "<MouseWheel>",
-            lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"),
+            lambda e: (ToolTip.hide_active(), self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")),
         )
 
         # --- Card Inspector Footer ---
@@ -1980,11 +2133,38 @@ class EzPickApp:
         self.root.after(150 if self._window_visible else 1000, self._tick)
 
     def _clear_list(self) -> None:
+        ToolTip.hide_active()
         for w in self.list_frame.winfo_children():
             w.destroy()
 
     def _card_display_name(self, c: CardInfo) -> str:
         return c.name_it if self.italian_names.get() else c.name_en
+
+    def _inspect_card(self, c: CardInfo) -> None:
+        pt = f" [{c.pt_str}]" if c.pt_str else ""
+        self.lbl_insp_title.config(text=f"{self._card_display_name(c)}  {c.mana_cost}{pt}")
+        tline = " ".join(c.types) + (f" — {' '.join(c.subtypes)}" if c.subtypes else "")
+        r = self.stats.lookup(c)
+        extra = []
+        if r and r.gih_wr is not None:
+            extra.append(f"17L GIH {r.gih_wr*100:.1f}%")
+        if r and r.alsa is not None:
+            extra.append(f"ALSA {r.alsa:.2f}")
+        meta = tline + ("  |  " + " · ".join(extra) if extra else "")
+        self.lbl_insp_meta.config(text=meta)
+        txt = c.text_it if self.italian_names.get() else c.text_en
+        self.lbl_insp_text.config(text=txt[:340] if txt else "(Nessun testo abilità)")
+
+    def _bind_card_row(self, row: tk.Frame, c: CardInfo) -> None:
+        row.configure(cursor="hand2")
+        def _bind_all(w: tk.Widget):
+            w.bind("<Button-1>", lambda e, card=c: self._inspect_card(card))
+            for ch in w.winfo_children():
+                _bind_all(ch)
+        _bind_all(row)
+        tline = " ".join(c.types) + (f" — {' '.join(c.subtypes)}" if c.subtypes else "")
+        tip = f"{self._card_display_name(c)} {c.mana_cost}\n{tline}\nClicca per leggere il testo in basso."
+        ToolTip(row, tip, delay_ms=650, timeout_ms=5000).attach_children()
 
     def _inspect_pick(self, sp: ScoredPick) -> None:
         c = sp.card
@@ -2194,6 +2374,15 @@ class EzPickApp:
                     _bind_all(ch, pick_obj)
 
             _bind_all(row, sp)
+            bd_parts = [f"Base {sp.base_score:.0f}"]
+            if sp.color_bonus:
+                bd_parts.append(f"Col {sp.color_bonus:+.0f}")
+            if sp.curve_bonus:
+                bd_parts.append(f"Mazzo {sp.curve_bonus:+.0f}")
+            if sp.synergy_bonus:
+                bd_parts.append(f"Sin {sp.synergy_bonus:+.0f}")
+            tip_txt = f"{self._card_display_name(card)} ({sp.grade} · {sp.total_score:.0f})\n" + " · ".join(bd_parts) + "\nClicca per vedere il testo completo in basso."
+            ToolTip(row, tip_txt, delay_ms=650, timeout_ms=5000).attach_children()
 
         if scored:
             self._inspect_pick(scored[0])
@@ -2230,6 +2419,7 @@ class EzPickApp:
             tk.Label(row, text=c.color_str[:2], bg=MANA_BG[ck], fg=MANA_FG[ck], font=("Segoe UI", 7, "bold"), width=3).pack(side="left", padx=(0, 6))
             tk.Label(row, text=self._card_display_name(c), bg="#151823", fg="#e2e8f0", font=("Segoe UI", 9)).pack(side="left")
             tk.Label(row, text=c.mana_cost, bg="#151823", fg="#94a3b8", font=("Segoe UI", 8)).pack(side="right")
+            self._bind_card_row(row, c)
 
     def _render_deck(self) -> None:
         self._clear_list()
@@ -2260,6 +2450,7 @@ class EzPickApp:
             tk.Label(r, text=c.color_str[:2], bg=MANA_BG[ck], fg=MANA_FG[ck], font=("Segoe UI", 7, "bold"), width=3).pack(side="left", padx=(0, 6))
             tk.Label(r, text=self._card_display_name(c), bg="#151823", fg="#e2e8f0", font=("Segoe UI", 8)).pack(side="left")
             tk.Label(r, text=c.mana_cost, bg="#151823", fg="#94a3b8", font=("Segoe UI", 8)).pack(side="right")
+            self._bind_card_row(r, c)
 
         if basics:
             sec(f"🌍 TERRE BASE ({sum(basics.values())})", "#fbbf24")
@@ -2277,6 +2468,7 @@ class EzPickApp:
                 r.pack(fill="x", padx=6, pady=1)
                 tk.Label(r, text=self._card_display_name(c), bg="#12151f", fg="#64748b", font=("Segoe UI", 8)).pack(side="left")
                 tk.Label(r, text=c.mana_cost, bg="#12151f", fg="#475569", font=("Segoe UI", 8)).pack(side="right")
+                self._bind_card_row(r, c)
 
     def _render_match(self) -> None:
         self._clear_list()
@@ -2344,6 +2536,7 @@ class EzPickApp:
             tk.Label(r, text=c.color_str[:2], bg=MANA_BG[ck], fg=MANA_FG[ck], font=("Segoe UI", 7, "bold"), width=3).pack(side="left", padx=(0, 6))
             tk.Label(r, text=self._card_display_name(c), bg="#151823", fg="#e2e8f0", font=("Segoe UI", 8)).pack(side="left")
             tk.Label(r, text=suffix or c.mana_cost, bg="#151823", fg="#94a3b8", font=("Segoe UI", 8)).pack(side="right")
+            self._bind_card_row(r, c)
 
         def group_bf(items: List[Tuple[CardInfo, bool, str]]) -> List[Tuple[CardInfo, int, int, str]]:
             grouped: Dict[Tuple[str, str], List[Any]] = {}
