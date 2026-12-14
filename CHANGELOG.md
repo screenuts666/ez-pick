@@ -2,6 +2,11 @@
 
 Tutte le modifiche rilevanti di **ez-pick** seguono il [Semantic Versioning](https://semver.org/).
 
+## [1.2.4] - 2026-12-14
+
+### Fixed
+- **Manabase 17 terre (regola Karsten completa):** nei mazzi bicolore garantisce ora almeno **7 fonti** al colore secondario se ha 5+ carte o 3+ drop a costo 1–2 (es. `10× Forest / 7× Swamp` invece di `11/6` con 8 carte Nere!), e almeno **8 fonti** (`9/8`) se ha doppi simboli a costo ≤ 4.
+
 ## [1.2.3] - 2026-12-14
 
 ### Added & Improved

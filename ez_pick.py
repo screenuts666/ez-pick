@@ -35,7 +35,7 @@ from tkinter import ttk
 # ---------------------------------------------------------------------------
 
 APP_NAME = "ez-pick"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -1589,18 +1589,24 @@ class DraftScorer:
         main_obj_ids = {id(c) for c in main}
         side = [c for c in cards if id(c) not in main_obj_ids]
 
-        # Step 4: Accurate 17-land manabase (Hybrid-aware + early-drop weight + double-pip floor!)
+        # Step 4: Accurate 17-land manabase (Hybrid-aware + early-drop weight + Karsten floors!)
         total_lands = max(0, 40 - len(selected))
         basics_needed = max(0, total_lands - len(main_nonbasics))
         pip_totals = {col: 0.0 for col in "WUBRG"}
+        color_card_counts = {col: 0 for col in "WUBRG"}
+        early_card_counts = {col: 0 for col in "WUBRG"}
         has_double_pip: Set[str] = set()
         for c in selected:
             early_w = 1.25 if c.cmc <= 2 else 1.0
             eff = c.effective_pips_for(top_colors)
             for col, cnt in eff.items():
-                pip_totals[col] += cnt * early_w
-                if cnt >= 2.0 and c.cmc <= 4:
-                    has_double_pip.add(col)
+                if cnt > 0:
+                    pip_totals[col] += cnt * early_w
+                    color_card_counts[col] += 1
+                    if c.cmc <= 2:
+                        early_card_counts[col] += 1
+                    if cnt >= 2.0 and c.cmc <= 4:
+                        has_double_pip.add(col)
 
         used_colors = [col for col, cnt in pip_totals.items() if cnt > 0]
         if not used_colors:
@@ -1618,10 +1624,17 @@ class DraftScorer:
             if cnt > 0:
                 basics[col] = cnt
                 assigned += cnt
-        # Karsten double-pip guardrail: in 2-color 17-land decks, bump a 7-source color with CC@<=4 to 8/9
+        # Frank Karsten Limited manabase guardrails for 2-color 17-land decks:
+        #   - Secondary color with double-pip (CC) at CMC <= 4 -> minimum 8 sources (9/8)
+        #   - Secondary color with 5+ cards OR 3+ early drops (CMC <= 2) -> minimum 7 sources (10/7)
         if len(sorted_cols) == 2 and basics_needed >= 16:
             c1, c2 = sorted_cols[0], sorted_cols[1]
-            if c2 in has_double_pip and basics.get(c2, 0) < 8 and basics.get(c1, 0) >= 10:
+            min_c2 = 0
+            if c2 in has_double_pip:
+                min_c2 = 8
+            elif color_card_counts[c2] >= 5 or early_card_counts[c2] >= 3:
+                min_c2 = 7
+            while min_c2 > 0 and basics.get(c2, 0) < min_c2 and basics.get(c1, 0) > 9:
                 basics[c1] -= 1
                 basics[c2] = basics.get(c2, 0) + 1
 
