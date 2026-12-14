@@ -2,6 +2,14 @@
 
 Tutte le modifiche rilevanti di **ez-pick** seguono il [Semantic Versioning](https://semver.org/).
 
+## [1.2.3] - 2026-12-14
+
+### Added & Improved
+- **Ordinamento `Mana → Colore` e `Colore → Mana`** nelle tab `MAZZO`, `POOL` e `MATCH` (salvato in `config.json`):
+  - **`Mana → Colore`** (default): costo di mana sempre fisso (`1→6`) e carte raggruppate per colore (`W→U→B→R→G→Gold→Incolore`) dentro ogni costo — identico a MTG Arena!
+  - **`Colore → Mana`**: raggruppa tutto per colore e poi per costo di mana (`1→6`).
+- **Raggruppamento copie (`2x`, `3x`) nella tab `MAZZO`** (sia Maindeck che Sideboard) per un deckbuilding ancora più rapido.
+
 ## [1.2.2] - 2026-12-14
 
 ### Added

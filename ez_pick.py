@@ -35,7 +35,7 @@ from tkinter import ttk
 # ---------------------------------------------------------------------------
 
 APP_NAME = "ez-pick"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -98,6 +98,11 @@ MANA_FG = {
     "M": "#111318",
     "C": "#111318",
 }
+COLOR_SORT_ORDER = {"W": 0, "U": 1, "B": 2, "R": 3, "G": 4, "M": 5, "C": 6}
+
+
+def card_color_rank(c: "CardInfo") -> Tuple[int, str]:
+    return (COLOR_SORT_ORDER.get(c.color_key, 9), c.color_str)
 
 # Star Trek (TRK) color-pair archetypes: (Name, keywords, target_creatures, target_2drops, is_aggro)
 TRK_ARCHETYPES: Dict[Tuple[str, str], Tuple[str, List[str], int, int, bool]] = {
@@ -202,7 +207,8 @@ def acquire_single_instance_mutex() -> bool:
 def load_user_config() -> Dict[str, Any]:
     defaults: Dict[str, Any] = {
         "x": 20, "y": 40, "w": 455, "h": 760,
-        "alpha": 94, "italian_names": False, "pinned": True, "view_mode": "AUTO",
+        "alpha": 94, "italian_names": False, "pinned": True,
+        "view_mode": "AUTO", "sort_mode": "MANA_COLOR",
     }
     try:
         if os.path.exists(CONFIG_PATH):
@@ -2260,6 +2266,8 @@ class EzPickApp:
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         saved_mode = str(self.cfg.get("view_mode", "AUTO"))
         self.view_mode = tk.StringVar(value=saved_mode if saved_mode in ("AUTO", "DRAFT", "POOL", "MAZZO", "MATCH") else "AUTO")
+        saved_sort = str(self.cfg.get("sort_mode", "MANA_COLOR"))
+        self.sort_mode = tk.StringVar(value=saved_sort if saved_sort in ("MANA_COLOR", "COLOR_MANA") else "MANA_COLOR")
         self.locked_colors: List[str] = []
 
         # Pack 1 Table Signals accumulator (keyed by pick_num so re-renders never double count)
@@ -2535,6 +2543,7 @@ class EzPickApp:
             self.cfg["italian_names"] = bool(self.italian_names.get())
             self.cfg["pinned"] = bool(self.pinned.get())
             self.cfg["view_mode"] = str(self.view_mode.get())
+            self.cfg["sort_mode"] = str(self.sort_mode.get())
             save_user_config(self.cfg)
         except Exception:
             pass
@@ -2995,6 +3004,37 @@ class EzPickApp:
         if scored:
             self._inspect_pick(scored[0], copy_name=False)
 
+    def _toggle_sort_mode(self) -> None:
+        self.sort_mode.set("COLOR_MANA" if self.sort_mode.get() == "MANA_COLOR" else "MANA_COLOR")
+        self._persist_config_now()
+        self.refresh_ui()
+
+    def _card_sort_key(self, c: CardInfo) -> Tuple:
+        if self.sort_mode.get() == "COLOR_MANA":
+            return (c.is_land, card_color_rank(c), c.cmc, c.name_en)
+        # Default MANA_COLOR: Mana value ALWAYS fixed (1->6), grouped by Color inside each mana cost (like MTGA!)
+        return (c.is_land, c.cmc, card_color_rank(c), c.name_en)
+
+    def _render_sort_bar(self) -> None:
+        bar = tk.Frame(self.list_frame, bg="#121722", pady=3, padx=8)
+        bar.pack(fill="x", padx=6, pady=(4, 2))
+        tk.Label(bar, text="ORDINE:", bg="#121722", fg="#94a3b8", font=("Segoe UI", 7, "bold")).pack(side="left", padx=(0, 6))
+        for label, mode, tip in (
+            ("Mana → Colore", "MANA_COLOR", "Ordine fisso per costo di mana (1→6) e raggruppato per colore dentro ogni costo (identico a MTG Arena)."),
+            ("Colore → Mana", "COLOR_MANA", "Raggruppa tutte le carte per colore (W→U→B→R→G→Gold→Incolore) e poi in ordine di costo di mana (1→6)."),
+        ):
+            active = (self.sort_mode.get() == mode)
+            btn = tk.Button(
+                bar, text=label,
+                command=lambda m=mode: (self.sort_mode.set(m), self._persist_config_now(), self.refresh_ui()),
+                bg="#2563eb" if active else "#1e2333",
+                fg="#ffffff" if active else "#94a3b8",
+                activebackground="#3b82f6", activeforeground="#ffffff",
+                font=("Segoe UI", 7, "bold"), bd=0, padx=7, pady=2, cursor="hand2"
+            )
+            btn.pack(side="left", padx=2)
+            ToolTip(btn, tip)
+
     def _render_pool(self) -> None:
         self._clear_list()
         self._hide_signals_bar()
@@ -3011,8 +3051,9 @@ class EzPickApp:
             tk.Label(self.list_frame, text="Nessuna carta piccata finora.", bg="#0f1117", fg="#64748b", font=("Segoe UI", 9), pady=20).pack()
             return
 
+        self._render_sort_bar()
         cards = [self.db.get(g) for g in picked]
-        cards.sort(key=lambda c: (c.is_land, c.cmc, c.color_str, c.name_en))
+        cards.sort(key=self._card_sort_key)
         counts: Dict[int, int] = {}
         ordered: List[CardInfo] = []
         for c in cards:
@@ -3051,14 +3092,27 @@ class EzPickApp:
         sp_n = deck.get("noncreatures", sum(1 for c in main if not c.is_creature and not c.is_land))
         self.lbl_sub.config(text=f"Main: {cr_n} Creature · {sp_n} Magie + {sum(basics.values())} terre base | Tagli (Side): {len(side)}")
 
+        self._render_sort_bar()
+
         def sec(title, fg):
             tk.Label(self.list_frame, text=title, bg="#181c29", fg=fg, font=("Segoe UI", 8, "bold"), anchor="w", padx=8, pady=3).pack(fill="x", pady=(6, 2))
 
+        def group_sorted(card_list: List[CardInfo]) -> List[Tuple[CardInfo, int]]:
+            sorted_c = sorted(card_list, key=self._card_sort_key)
+            cnts: Dict[int, int] = {}
+            out: List[CardInfo] = []
+            for c in sorted_c:
+                if c.grp_id not in cnts:
+                    out.append(c)
+                cnts[c.grp_id] = cnts.get(c.grp_id, 0) + 1
+            return [(c, cnts[c.grp_id]) for c in out]
+
         sec(f"✅ MAINDECK ({len(main)})", "#34d399")
-        for c in sorted(main, key=lambda c: (c.is_land, c.cmc, c.name_en)):
+        for c, cnt in group_sorted(main):
             r = tk.Frame(self.list_frame, bg="#151823", pady=2, padx=8)
             r.pack(fill="x", padx=6, pady=1)
             ck = c.color_key
+            tk.Label(r, text=f"{cnt}x", bg="#151823", fg="#f5c542" if cnt > 1 else "#64748b", font=("Segoe UI", 8, "bold"), width=3).pack(side="left")
             tk.Label(r, text=c.color_str[:2], bg=MANA_BG[ck], fg=MANA_FG[ck], font=("Segoe UI", 7, "bold"), width=3).pack(side="left", padx=(0, 6))
             tk.Label(r, text=self._card_display_name(c), bg="#151823", fg="#e2e8f0", font=("Segoe UI", 8)).pack(side="left")
             tk.Label(r, text=c.mana_cost, bg="#151823", fg="#94a3b8", font=("Segoe UI", 8)).pack(side="right")
@@ -3075,9 +3129,12 @@ class EzPickApp:
 
         if side:
             sec(f"✂️ TAGLI / SIDEBOARD ({len(side)})", "#94a3b8")
-            for c in side:
+            for c, cnt in group_sorted(side):
                 r = tk.Frame(self.list_frame, bg="#12151f", pady=2, padx=8)
                 r.pack(fill="x", padx=6, pady=1)
+                ck = c.color_key
+                tk.Label(r, text=f"{cnt}x", bg="#12151f", fg="#64748b", font=("Segoe UI", 8, "bold"), width=3).pack(side="left")
+                tk.Label(r, text=c.color_str[:2], bg=MANA_BG[ck], fg=MANA_FG[ck], font=("Segoe UI", 7, "bold"), width=3).pack(side="left", padx=(0, 6))
                 tk.Label(r, text=self._card_display_name(c), bg="#12151f", fg="#64748b", font=("Segoe UI", 8)).pack(side="left")
                 tk.Label(r, text=c.mana_cost, bg="#12151f", fg="#475569", font=("Segoe UI", 8)).pack(side="right")
                 self._bind_card_row(r, c)
@@ -3210,7 +3267,7 @@ class EzPickApp:
         if rem_deck:
             section(f"📚 GRIMORIO RIMASTO ({rem_total} carte · % prossima pescata)", "#38bdf8")
             rem_items = [(self.db.get(gid), cnt) for gid, cnt in rem_deck.items()]
-            rem_items.sort(key=lambda x: (x[0].is_land, x[0].cmc, x[0].name_en))
+            rem_items.sort(key=lambda x: self._card_sort_key(x[0]))
             for c, cnt in rem_items:
                 pct = cnt / rem_total * 100.0
                 card_row(c, f"{pct:4.1f}%  {c.mana_cost}".strip(), prefix=f"{cnt}x")
