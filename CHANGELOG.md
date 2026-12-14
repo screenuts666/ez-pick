@@ -2,6 +2,12 @@
 
 Tutte le modifiche rilevanti di **ez-pick** seguono il [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - 2026-12-14
+
+### Fixed & Added
+- **Terre base sempre a voto `F` (1.0, badge `SKIP`)**: `ez-pick` non suggerirà mai più una Montagna/Palude/Foresta/Isola/Pianura base sopra una qualsiasi magia (le terre base sono gratis dopo il draft!).
+- **Logica Counter-Pick / Hate-Draft (`🛡️ HATE` / `💎 RARA`)**: quando nella bustina restano solo carte fuori colore, ordina correttamente per minaccia/valore assoluto (bombe, rare/mitiche e rimozioni prima del filler) e segnala esplicitamente il counter-pick migliore.
+
 ## [1.2.0] - 2026-12-14
 
 ### Improved

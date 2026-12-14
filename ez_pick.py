@@ -35,7 +35,7 @@ from tkinter import ttk
 # ---------------------------------------------------------------------------
 
 APP_NAME = "ez-pick"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -351,6 +351,13 @@ class CardInfo:
     @property
     def is_land(self) -> bool:
         return "Land" in self.types
+
+    @property
+    def is_basic_land(self) -> bool:
+        return self.is_land and (
+            self.name_en in ("Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes")
+            or (self.rarity == "L" and not self.text_en)
+        )
 
     @property
     def is_artifact(self) -> bool:
@@ -1196,6 +1203,20 @@ class DraftScorer:
         for gid in pack_ids:
             card = self.db.get(gid)
             rating = self.stats.lookup(card)
+
+            # Basic lands are FREE after the draft — NEVER pick a basic land over any spell!
+            if card.is_basic_land:
+                results.append(
+                    ScoredPick(
+                        card=card, rating=rating, total_score=1.0, base_score=1.0,
+                        color_bonus=0.0, curve_bonus=0.0, synergy_bonus=0.0,
+                        grade="F", source_tag="BASE",
+                        reasons=["Terra base (gratis dopo il draft!)"],
+                        role_badge="SKIP",
+                    )
+                )
+                continue
+
             base, src_tag, reasons = self.base_score(card, rating, omni=omni)
             color_bonus = 0.0
             curve_bonus = 0.0
@@ -1225,7 +1246,11 @@ class DraftScorer:
                             reasons.append("Fixing splash")
                             role_badge = "FIX"
                         else:
-                            color_bonus = -4.0 * commit
+                            color_bonus = -8.0 * commit
+                    elif card.is_land:
+                        # Non-fixing utility land (e.g. off-color activation)
+                        color_bonus = -9.0 * commit
+                        reasons.append("Terra utilità")
                     else:
                         color_bonus = 5.5 * commit
                         reasons.append("Incolore OK")
@@ -1254,6 +1279,16 @@ class DraftScorer:
                         pen *= 0.35
                         reasons.append("Pivot bomba?")
                     else:
+                        # Counter-pick / hate-draft ordering among off-color spells:
+                        # Rank dangerous bombs, removal, and rares above weak off-color filler
+                        hate_tie = 0.0
+                        if card.rarity in ("M", "R"):
+                            hate_tie += 4.0
+                        if self.is_removal(card):
+                            hate_tie += 2.5
+                        if not card.is_land:
+                            hate_tie += 1.5
+                        pen += hate_tie
                         reasons.append("Fuori colore")
                     color_bonus = pen
 
@@ -1337,6 +1372,13 @@ class DraftScorer:
             )
 
         results.sort(key=lambda sp: sp.total_score, reverse=True)
+
+        # Counter-pick / Hate-draft labeling: if top non-land pick is off-color, highlight it clearly!
+        if not omni and results and results[0].color_bonus < -5.0 and not results[0].card.is_basic_land:
+            top = results[0]
+            top.role_badge = "💎 RARA" if top.card.rarity in ("M", "R") else "🛡️ HATE"
+            top.reasons = ["Counter-pick (togli minaccia!)"] + [r for r in top.reasons if r != "Fuori colore"][:2]
+
         return results, pool
 
     def _is_combat_trick_or_situational(self, card: CardInfo) -> bool:
