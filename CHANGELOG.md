@@ -2,6 +2,16 @@
 
 Tutte le modifiche rilevanti di **ez-pick** seguono il [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-14
+
+### Improved
+- **Supporto nativo Mana Ibrido (`{(U/R)}`, `{(U/B)}`, ecc.)** sia in Draft sia nell'Auto-Deckbuilder (`MAZZO`): carte come `Gray and Adira, Forever Joined` o `Lore` ora vengono riconosciute come 100% giocabili in Nero-Rosso senza terre Blu e conteggiate sui simboli corretti.
+- **Auto-Deckbuilder Pro da 40 carte (`build_40_card_deck`)**:
+  - Valutazione *Win-Rate-First* (usa `GIH WR` + `GP WR` + `Play Rate` ignorando l'`ALSA` da draft, così non taglia più i drop a 5 fortissimi come `Cha'DIch Investigator`).
+  - Bilanciamento automatico Creature/Magie (~14 creature), curva fluida, bonus rimozioni dinamico (priorità alle rimozioni efficienti CMC ≤ 3) e *diminishing returns* su duplicati di combat trick / mana dork fragili (basta 3× di trick inutili!).
+  - Riconoscimento preciso delle rimozioni creatura (distinte dallo spacca-artefatti puro) e dei motori ripetibili di segnalini `+1/+1` (es. `Sickbay`).
+  - Calcolo manabase 17 terre con peso extra per i drop a 1–2 e soglia minima per i doppi simboli colorati (regola Karsten, es. 9/8 invece di 10/7 con `{2}{R}{R}`).
+
 ## [1.1.0] - 2026-12-12
 
 ### Added

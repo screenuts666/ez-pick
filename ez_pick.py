@@ -35,7 +35,7 @@ from tkinter import ttk
 # ---------------------------------------------------------------------------
 
 APP_NAME = "ez-pick"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -107,7 +107,7 @@ TRK_ARCHETYPES: Dict[Tuple[str, str], Tuple[str, List[str], int, int, bool]] = {
     ("W", "G"): ("Doctors / +1/+1 Counters", ["doctor", "+1/+1 counter", "counter", "life", "vigilance"], 16, 6, False),
     ("U", "B"): ("Dilemma / Control", ["dilemma", "choose", "counter target", "draw", "destroy", "surveil"], 12, 4, False),
     ("U", "R"): ("Scientists / Spells", ["scientist", "instant", "sorcery", "noncreature", "draw", "prowess", "cast"], 12, 5, False),
-    ("B", "R"): ("Klingons / Sacrifice", ["klingon", "dies", "sacrifice", "damage", "menace", "haste"], 16, 6, True),
+    ("B", "R"): ("Klingons / Sacrifice", ["klingon", "dies", "sacrifice", "menace", "haste"], 16, 6, True),
     ("B", "G"): ("Archaeology / Graveyard", ["graveyard", "mill", "return", "archaeolog", "exile", "from your graveyard"], 15, 5, False),
     ("R", "G"): ("Away Team / Landfall", ["landfall", "land", "enters", "search your library for a", "trample", "ramp"], 16, 5, False),
     ("U", "G"): ("Exploration / Value", ["explore", "draw", "land", "counter", "modal", "flash", "beam"], 14, 5, False),
@@ -374,12 +374,67 @@ class CardInfo:
             return f"{self.power}/{self.toughness}"
         return ""
 
+    def mana_tokens(self) -> List[str]:
+        return re.findall(r"\{([^}]+)\}", self.mana_cost)
+
     def pip_counts(self) -> Dict[str, int]:
         counts = {c: 0 for c in "WUBRG"}
-        for tok in re.findall(r"\{([^}]+)\}", self.mana_cost):
+        for tok in self.mana_tokens():
             for ch in tok:
                 if ch in counts:
                     counts[ch] += 1
+        return counts
+
+    def off_color_pips_for(self, deck_colors: List[str]) -> int:
+        """
+        True MTG mana-casting check: handles Hybrid mana like {(U/R)} or {U/B}!
+        A hybrid pip {(U/R)} requires 0 off-color pips if EITHER U or R is in deck_colors.
+        """
+        if not deck_colors:
+            return 0
+        allowed = set(deck_colors)
+        tokens = self.mana_tokens()
+        if not tokens:
+            return sum(1 for c in self.colors if c not in allowed)
+        off = 0
+        for tok in tokens:
+            clean = tok.replace("(", "").replace(")", "")
+            if "/" in clean:
+                # Hybrid / twobrid token (e.g. U/R, 2/W, W/P)
+                parts = clean.split("/")
+                color_opts = [p for p in parts if p in "WUBRG"]
+                has_generic = any(p.isdigit() or p == "P" for p in parts)
+                if color_opts and not has_generic and not any(c in allowed for c in color_opts):
+                    off += 1
+            else:
+                for ch in clean:
+                    if ch in "WUBRG" and ch not in allowed:
+                        off += 1
+        return off
+
+    def is_castable_with(self, deck_colors: List[str]) -> bool:
+        return self.off_color_pips_for(deck_colors) == 0
+
+    def effective_pips_for(self, deck_colors: List[str]) -> Dict[str, float]:
+        """Counts colored pips paid by deck_colors (hybrid {(U/R)} in BR counts as R, not U!)."""
+        allowed = set(deck_colors)
+        counts: Dict[str, float] = {c: 0.0 for c in "WUBRG"}
+        for tok in self.mana_tokens():
+            clean = tok.replace("(", "").replace(")", "")
+            if "/" in clean:
+                color_opts = [p for p in clean.split("/") if p in "WUBRG"]
+                matching = [c for c in color_opts if c in allowed]
+                if len(matching) == 1:
+                    counts[matching[0]] += 1.0
+                elif len(matching) >= 2:
+                    for c in matching:
+                        counts[c] += 1.0 / len(matching)
+                elif color_opts:
+                    counts[color_opts[0]] += 1.0
+            else:
+                for ch in clean:
+                    if ch in counts:
+                        counts[ch] += 1.0
         return counts
 
 
@@ -733,20 +788,27 @@ class DraftScorer:
         if card.is_land:
             return False
         t = card.text_en.lower()
-        return any(
-            k in t
-            for k in (
-                "destroy target",
-                "exile target",
-                "deals ",
-                "gets -",
-                "fight",
-                "can't attack or block",
-                "return target creature",
-                "tap target creature",
-                "put a stun counter",
-            )
-        )
+        # Specifically creature / permanent / any-target removal (NOT pure artifact/enchantment hate!)
+        if any(k in t for k in (
+            "destroy target creature",
+            "destroy target nonland",
+            "destroy target nonartifact creature",
+            "destroy target permanent",
+            "destroy target planeswalker",
+            "exile target creature",
+            "exile target nonland",
+            "exile target permanent",
+            "gets -",
+            "fight",
+            "can't attack or block",
+            "return target creature",
+            "tap target creature",
+            "put a stun counter",
+        )):
+            return True
+        if "deals " in t and ("target creature" in t or "any target" in t or "target attacking" in t):
+            return True
+        return False
 
     def is_fixing(self, card: CardInfo) -> bool:
         t = card.text_en.lower()
@@ -769,8 +831,10 @@ class DraftScorer:
             score += 7.0
         if "draw two" in t or "draw three" in t or "draw a card" in t:
             score += 5.5
-        if "create " in t and "token" in t:
+        if "create " in t and ("creature token" in t or "treasure token" in t or "token that's a copy" in t):
             score += 4.5
+        if "+1/+1 counter" in t and ("beginning of" in t or "whenever" in t):
+            score += 5.5
         if "destroy all" in t or "exile all" in t:
             score += 8.0
         for kw, val in (
@@ -793,7 +857,7 @@ class DraftScorer:
                 pass
         elif card.is_land and self.is_fixing(card):
             score += 9.0
-        if len(card.colors) >= 2:
+        if len(card.colors) >= 2 and not any("/" in tok for tok in card.mana_tokens()):
             score -= 2.5 * (len(card.colors) - 1)
         return max(20.0, min(92.0, score))
 
@@ -1146,9 +1210,8 @@ class DraftScorer:
                     synergy_bonus += min(4.0, 1.5 + max(combined_signals.get(c, 0.0) for c in card.colors) * 0.6)
 
             if not omni and commit > 0 and top_colors:
-                pips = card.pip_counts()
-                off_cols = [c for c in card.colors if c not in top_colors]
-                off_pips = sum(pips[c] for c in off_cols)
+                off_pips = card.off_color_pips_for(top_colors)
+                castable = (off_pips == 0)
 
                 if not card.colors:
                     if card.is_land and self.is_fixing(card):
@@ -1166,8 +1229,12 @@ class DraftScorer:
                     else:
                         color_bonus = 5.5 * commit
                         reasons.append("Incolore OK")
-                elif not off_cols:
-                    if len(card.colors) == 2 and len(top_colors) == 2:
+                elif castable:
+                    is_hybrid_cast = any(c not in top_colors for c in card.colors)
+                    if is_hybrid_cast:
+                        color_bonus = (10.5 if len(top_colors) == 2 else 6.5) * commit
+                        reasons.append(f"Ibrida OK ({''.join(top_colors)})")
+                    elif len(card.colors) == 2 and len(top_colors) == 2:
                         color_bonus = 13.5 * commit
                         reasons.append(f"Gold {''.join(top_colors)}!")
                     else:
@@ -1272,6 +1339,65 @@ class DraftScorer:
         results.sort(key=lambda sp: sp.total_score, reverse=True)
         return results, pool
 
+    def _is_combat_trick_or_situational(self, card: CardInfo) -> bool:
+        if card.is_creature or card.is_land:
+            return False
+        t = card.text_en.lower()
+        if self.is_removal(card):
+            return False
+        return (
+            "gets +" in t
+            or "until end of turn" in t
+            or "look at the top" in t
+            or "exile the top two" in t
+        )
+
+    def _is_fragile_dork(self, card: CardInfo) -> bool:
+        if not card.is_creature:
+            return False
+        t = card.text_en.lower()
+        return ("{t}: add " in t) and card.toughness in ("1", "2") and card.cmc <= 2
+
+    def _deck_card_power(self, card: CardInfo, rating: Optional[CardRating17L], omni: bool) -> float:
+        """
+        Win-rate-first score specifically for DECKBUILDING (ignores ALSA/ATA pick order!).
+        Uses GIH WR + GP WR + play_rate + high pick_rate (for low-sample Rares/Uncommons).
+        """
+        if omni:
+            b, _, _ = self._omniscience_score(card)
+            return b
+        heur = self._heuristic_base(card)
+        if not rating:
+            return heur
+        signals: List[Tuple[float, float]] = []
+        if rating.gih_wr is not None:
+            n = max(200, rating.gih_games or 500)
+            shrunk = (rating.gih_wr * n + 0.545 * 280.0) / (n + 280.0)
+            gih_s = 50.0 + (shrunk - 0.50) * 390.0
+            if rating.iwd is not None:
+                gih_s += max(-4.0, min(6.0, rating.iwd * 45.0))
+            signals.append((max(18.0, min(98.0, gih_s)), 0.65))
+        if rating.gp_wr is not None:
+            n = max(200, rating.gp_games or 400)
+            shrunk_gp = (rating.gp_wr * n + 0.54 * 320.0) / (n + 320.0)
+            gp_s = 50.0 + (shrunk_gp - 0.50) * 360.0
+            signals.append((max(18.0, min(96.0, gp_s)), 0.42 if not signals else 0.18))
+        # High pick_rate & play_rate are strong signals for Rares/Uncommons that lack GIH WR yet
+        if rating.gih_wr is None and rating.pick_rate is not None:
+            # 2-color cards are only pickable by a fraction of the draft table -> normalize pick_rate
+            pr = rating.pick_rate * (1.35 if len(card.colors) >= 2 else 1.0)
+            pr_s = 48.0 + min(0.85, pr) * 62.0
+            signals.append((pr_s, 0.38 if pr >= 0.30 else 0.22))
+        if rating.play_proxy is not None:
+            heur += max(-8.0, min(12.0, (rating.play_proxy - 0.65) * 40.0))
+        if rating.gih_wr is None and rating.alsa is not None and rating.alsa <= 3.8:
+            signals.append((92.0 - rating.alsa * 5.0, 0.28))
+        if not signals:
+            return max(15.0, min(98.0, heur))
+        w_sum = sum(w for _, w in signals)
+        h_w = 0.15 if rating.gih_wr is not None else 0.26
+        return max(15.0, min(99.0, (sum(v * w for v, w in signals) + heur * h_w) / (w_sum + h_w)))
+
     def build_40_card_deck(
         self,
         picked_ids: List[int],
@@ -1280,63 +1406,163 @@ class DraftScorer:
     ) -> Dict[str, Any]:
         pool = self.analyze_pool(picked_ids, locked_colors=locked_colors, pack_num=3, pick_num=14)
         top_colors = pool["top_colors"] or ["W", "B"]
+        arch_keywords: List[str] = pool["arch_keywords"]
+        target_creatures = max(12, min(14, int(pool.get("target_creatures", 15)) - 2))
         cards = [self.db.get(g) for g in picked_ids]
 
-        scored_pool: List[Tuple[CardInfo, float, bool]] = []
+        if omni:
+            scored_omni = [(c, self._deck_card_power(c, self.stats.lookup(c), True)) for c in cards if not c.is_land]
+            scored_omni.sort(key=lambda x: x[1], reverse=True)
+            main = [c for c, _ in scored_omni[:40]]
+            side = [c for c in cards if c.is_land] + [c for c, _ in scored_omni[40:]]
+            return {
+                "main": main, "side": side, "basics": {},
+                "top_colors": top_colors, "archetype": "Omniscience (0 terre!)",
+                "creatures": sum(1 for c in main if c.is_creature),
+                "noncreatures": sum(1 for c in main if not c.is_creature and not c.is_land),
+            }
+
+        # Step 1: Score every card for deckbuilding (win-rate-first + Hybrid-aware + synergy!)
+        nonbasic_lands: List[Tuple[CardInfo, float]] = []
+        castable_spells: List[Tuple[CardInfo, float]] = []
+        off_color_spells: List[Tuple[CardInfo, float]] = []
+        nonplayable_lands: List[CardInfo] = []
+
         for c in cards:
             r = self.stats.lookup(c)
-            b, _, _ = self.base_score(c, r, omni=omni)
-            if omni:
-                in_deck_ok = not c.is_land
-                adj = b
-            else:
-                off = [col for col in c.colors if col not in top_colors]
-                if c.is_land:
-                    in_deck_ok = self.is_fixing(c) and any(col in top_colors for col in c.color_identity)
-                    adj = b + (15 if in_deck_ok else -40)
-                elif not off:
-                    in_deck_ok = True
-                    adj = b + (4.0 if c.is_creature and c.cmc == 2 else 0.0) + (5.0 if self.is_removal(c) else 0.0)
-                elif len(off) == 1 and c.pip_counts()[off[0]] == 1 and b >= 76 and pool["fixing"] >= 1:
-                    in_deck_ok = True
-                    adj = b - 6.0
+            pwr = self._deck_card_power(c, r, omni=False)
+            if arch_keywords:
+                blob = (c.name_en + " " + " ".join(c.subtypes) + " " + c.text_en).lower()
+                hits = sum(1 for kw in arch_keywords if kw in blob)
+                if hits >= 2:
+                    pwr += 3.5
+                elif hits == 1:
+                    pwr += 1.5
+
+            if c.is_land:
+                matches = sum(1 for col in c.color_identity if col in top_colors)
+                if self.is_fixing(c) and matches >= 2:
+                    nonbasic_lands.append((c, pwr + 10.0))
                 else:
-                    in_deck_ok = False
-                    adj = b - 35.0
-            scored_pool.append((c, adj, in_deck_ok))
+                    nonplayable_lands.append(c)
+                continue
 
-        scored_pool.sort(key=lambda x: x[1], reverse=True)
-        if omni:
-            main = [c for c, _, ok in scored_pool if ok][:40]
-            side = [c for c, _, ok in scored_pool if not ok] + [c for c, _, ok in scored_pool if ok][40:]
-            return {"main": main, "side": side, "basics": {}, "top_colors": top_colors, "archetype": "Omniscience (0 terre!)"}
+            off_pips = c.off_color_pips_for(top_colors)
+            if off_pips == 0:
+                # 100% castable (including Hybrid cards like Gray and Adira / Lore!)
+                castable_spells.append((c, pwr))
+            elif off_pips == 1 and pwr >= 82.0 and pool["fixing"] >= 2:
+                # True splash bomb with real fixing
+                castable_spells.append((c, pwr - 8.0))
+            else:
+                off_color_spells.append((c, pwr))
 
-        nonbasic_lands = [c for c, _, ok in scored_pool if ok and c.is_land][:3]
-        spells_ok = [c for c, _, ok in scored_pool if ok and not c.is_land]
+        # Step 2: Apply diminishing returns on duplicate tricks / cantrips / fragile dorks
+        castable_spells.sort(key=lambda x: x[1], reverse=True)
+        seen_copies: Dict[str, int] = {}
+        adjusted_spells: List[Tuple[CardInfo, float]] = []
+        for c, pwr in castable_spells:
+            n_prev = seen_copies.get(c.name_en, 0)
+            seen_copies[c.name_en] = n_prev + 1
+            adj = pwr
+            if n_prev >= 1 and (self._is_combat_trick_or_situational(c) or self._is_fragile_dork(c)):
+                adj -= 7.0 if n_prev == 1 else 15.0
+            adjusted_spells.append((c, adj))
+
+        # Step 3: Greedy curve-, removal- & creature-balanced selection of 23 spells
         target_spells = 23
-        main_spells = spells_ok[:target_spells]
-        if len(main_spells) < target_spells:
-            rest = [c for c, _, ok in scored_pool if not ok and not c.is_land]
-            main_spells.extend(rest[: target_spells - len(main_spells)])
+        selected: List[CardInfo] = []
+        remaining = list(adjusted_spells)
+        curve_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+        crea_cnt = 0
+        rem_cnt = 0
 
-        main_set_ids = [id(c) for c in main_spells] + [id(c) for c in nonbasic_lands]
-        side = [c for c, _, _ in scored_pool if id(c) not in main_set_ids]
+        while len(selected) < target_spells and remaining:
+            slots_left = target_spells - len(selected)
+            crea_needed = max(0, target_creatures - crea_cnt)
+            best_idx = 0
+            best_val = -999.0
+            for idx, (c, base_p) in enumerate(remaining):
+                val = base_p
+                bkt = min(5, max(1, c.cmc))
+                is_rem = self.is_removal(c)
+                # Dynamic removal bonus: prioritize efficient removal (CMC <= 3), modest for clunky 5+ mana removal
+                if is_rem:
+                    if rem_cnt < 5:
+                        val += 6.0 if c.cmc <= 3 else (3.5 if c.cmc == 4 else 1.0)
+                    elif rem_cnt < 7:
+                        val += 3.0 if c.cmc <= 3 else 0.0
+                    else:
+                        val += 0.5 if c.cmc <= 3 else -2.5
+                # Protect healthy creature count (~13-14) without cutting true bombs or removal
+                if c.is_creature:
+                    if crea_needed >= slots_left:
+                        val += 12.0
+                    elif crea_needed > 0:
+                        val += 3.0
+                else:
+                    is_premium_noncrea = is_rem or base_p >= 69.0
+                    if crea_needed >= slots_left and not is_premium_noncrea:
+                        val -= 12.0
+                    elif crea_needed > 4 and not is_premium_noncrea:
+                        val -= 3.5
+                # Smooth curve guardrails (don't flood 5+ drops or 12 mediocre 2-drops)
+                if bkt == 5 and curve_counts[5] >= 4:
+                    val -= 10.0
+                elif bkt == 5 and curve_counts[5] < 3 and base_p >= 66.0:
+                    val += 3.0
+                elif bkt == 2 and c.is_creature and curve_counts[2] < 5:
+                    val += 3.0
+                elif bkt == 2 and curve_counts[2] >= 11:
+                    val -= 4.0
+                elif bkt == 3 and curve_counts[3] < 4:
+                    val += 2.0
+                if val > best_val:
+                    best_val = val
+                    best_idx = idx
+            chosen_c, _ = remaining.pop(best_idx)
+            selected.append(chosen_c)
+            curve_counts[min(5, max(1, chosen_c.cmc))] += 1
+            if chosen_c.is_creature:
+                crea_cnt += 1
+            if self.is_removal(chosen_c):
+                rem_cnt += 1
 
-        total_lands = max(0, 40 - len(main_spells))
-        basics_needed = max(0, total_lands - len(nonbasic_lands))
-        pip_totals = {col: 0 for col in "WUBRG"}
-        for c in main_spells:
-            for col, cnt in c.pip_counts().items():
-                pip_totals[col] += cnt
+        # Fallback if pool had <23 on-color spells
+        if len(selected) < target_spells:
+            off_color_spells.sort(key=lambda x: x[1], reverse=True)
+            for c, _ in off_color_spells:
+                if len(selected) >= target_spells:
+                    break
+                selected.append(c)
+
+        main_nonbasics = [c for c, _ in sorted(nonbasic_lands, key=lambda x: x[1], reverse=True)[:3]]
+        main = selected + main_nonbasics
+        main_obj_ids = {id(c) for c in main}
+        side = [c for c in cards if id(c) not in main_obj_ids]
+
+        # Step 4: Accurate 17-land manabase (Hybrid-aware + early-drop weight + double-pip floor!)
+        total_lands = max(0, 40 - len(selected))
+        basics_needed = max(0, total_lands - len(main_nonbasics))
+        pip_totals = {col: 0.0 for col in "WUBRG"}
+        has_double_pip: Set[str] = set()
+        for c in selected:
+            early_w = 1.25 if c.cmc <= 2 else 1.0
+            eff = c.effective_pips_for(top_colors)
+            for col, cnt in eff.items():
+                pip_totals[col] += cnt * early_w
+                if cnt >= 2.0 and c.cmc <= 4:
+                    has_double_pip.add(col)
 
         used_colors = [col for col, cnt in pip_totals.items() if cnt > 0]
         if not used_colors:
             used_colors = top_colors[:2]
-        total_pips = sum(pip_totals[col] for col in used_colors) or 1
+        total_pips = sum(pip_totals[col] for col in used_colors) or 1.0
         basics: Dict[str, int] = {}
         assigned = 0
-        for i, col in enumerate(sorted(used_colors, key=lambda x: pip_totals[x], reverse=True)):
-            if i == len(used_colors) - 1:
+        sorted_cols = sorted(used_colors, key=lambda x: pip_totals[x], reverse=True)
+        for i, col in enumerate(sorted_cols):
+            if i == len(sorted_cols) - 1:
                 cnt = max(0, basics_needed - assigned)
             else:
                 cnt = max(1, round(basics_needed * pip_totals[col] / total_pips))
@@ -1344,13 +1570,21 @@ class DraftScorer:
             if cnt > 0:
                 basics[col] = cnt
                 assigned += cnt
+        # Karsten double-pip guardrail: in 2-color 17-land decks, bump a 7-source color with CC@<=4 to 8/9
+        if len(sorted_cols) == 2 and basics_needed >= 16:
+            c1, c2 = sorted_cols[0], sorted_cols[1]
+            if c2 in has_double_pip and basics.get(c2, 0) < 8 and basics.get(c1, 0) >= 10:
+                basics[c1] -= 1
+                basics[c2] = basics.get(c2, 0) + 1
 
         return {
-            "main": main_spells + nonbasic_lands,
+            "main": main,
             "side": side,
             "basics": basics,
             "top_colors": top_colors,
             "archetype": pool["archetype"],
+            "creatures": sum(1 for c in selected if c.is_creature),
+            "noncreatures": sum(1 for c in selected if not c.is_creature),
         }
 
 
@@ -2756,7 +2990,9 @@ class EzPickApp:
         total_cards = len(main) + sum(basics.values())
         self.lbl_headline.config(text=f"🃏 Mazzo Consigliato ({total_cards} carte) — {''.join(deck['top_colors'])}")
         self.lbl_strategy.config(text=f"Archetipo: {deck['archetype'] or 'Midrange'} | Terre base: " + (", ".join(f"{cnt}× {BASIC_LAND_NAME[col]}" for col, cnt in basics.items()) or "0"))
-        self.lbl_sub.config(text=f"Main: {len(main)} magie/terre non-base + {sum(basics.values())} terre base | Tagli (Side): {len(side)}")
+        cr_n = deck.get("creatures", sum(1 for c in main if c.is_creature))
+        sp_n = deck.get("noncreatures", sum(1 for c in main if not c.is_creature and not c.is_land))
+        self.lbl_sub.config(text=f"Main: {cr_n} Creature · {sp_n} Magie + {sum(basics.values())} terre base | Tagli (Side): {len(side)}")
 
         def sec(title, fg):
             tk.Label(self.list_frame, text=title, bg="#181c29", fg=fg, font=("Segoe UI", 8, "bold"), anchor="w", padx=8, pady=3).pack(fill="x", pady=(6, 2))
