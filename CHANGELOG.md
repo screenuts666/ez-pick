@@ -2,6 +2,11 @@
 
 Tutte le modifiche rilevanti di **ez-pick** seguono il [Semantic Versioning](https://semver.org/).
 
+## [1.2.2] - 2026-12-14
+
+### Added
+- **Click-to-Copy nome carta**: cliccando qualsiasi carta nelle tab `DRAFT`, `POOL`, `MAZZO` o `MATCH` il nome viene subito copiato negli appunti (`📋 Copiato negli appunti: ...`, pronto per `Ctrl+V` nella barra di ricerca di MTG Arena) oltre a mostrare il testo completo in basso.
+
 ## [1.2.1] - 2026-12-14
 
 ### Fixed & Added

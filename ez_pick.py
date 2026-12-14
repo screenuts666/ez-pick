@@ -35,7 +35,7 @@ from tkinter import ttk
 # ---------------------------------------------------------------------------
 
 APP_NAME = "ez-pick"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -2689,9 +2689,22 @@ class EzPickApp:
     def _card_display_name(self, c: CardInfo) -> str:
         return c.name_it if self.italian_names.get() else c.name_en
 
+    def _copy_card_name(self, c: CardInfo) -> str:
+        name = self._card_display_name(c)
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(name)
+            self.root.update_idletasks()
+            self.lbl_17l.config(text=f"📋 Copiato negli appunti: {name}  |  {self.stats.status_text}", fg="#34d399")
+            self.root.after(2200, lambda: self.lbl_17l.config(text=self.stats.status_text, fg="#64748b"))
+        except Exception:
+            pass
+        return name
+
     def _inspect_card(self, c: CardInfo) -> None:
+        name = self._copy_card_name(c)
         pt = f" [{c.pt_str}]" if c.pt_str else ""
-        self.lbl_insp_title.config(text=f"{self._card_display_name(c)}  {c.mana_cost}{pt}")
+        self.lbl_insp_title.config(text=f"📋 {name}  {c.mana_cost}{pt}")
         tline = " ".join(c.types) + (f" — {' '.join(c.subtypes)}" if c.subtypes else "")
         r = self.stats.lookup(c)
         extra = []
@@ -2712,14 +2725,16 @@ class EzPickApp:
                 _bind_all(ch)
         _bind_all(row)
         tline = " ".join(c.types) + (f" — {' '.join(c.subtypes)}" if c.subtypes else "")
-        tip = f"{self._card_display_name(c)} {c.mana_cost}\n{tline}\nClicca per leggere il testo in basso."
+        tip = f"{self._card_display_name(c)} {c.mana_cost}\n{tline}\nClicca: copia nome negli appunti + mostra testo."
         ToolTip(row, tip, delay_ms=650, timeout_ms=5000).attach_children()
 
-    def _inspect_pick(self, sp: ScoredPick) -> None:
+    def _inspect_pick(self, sp: ScoredPick, copy_name: bool = True) -> None:
         c = sp.card
+        name = self._copy_card_name(c) if copy_name else self._card_display_name(c)
         pt = f" [{c.pt_str}]" if c.pt_str else ""
+        prefix = "📋 " if copy_name else ""
         self.lbl_insp_title.config(
-            text=f"{self._card_display_name(c)}  {c.mana_cost}{pt}  —  {sp.grade} ({sp.total_score:.0f})"
+            text=f"{prefix}{name}  {c.mana_cost}{pt}  —  {sp.grade} ({sp.total_score:.0f})"
         )
         parts = [f"Base {sp.base_score:.0f}"]
         if sp.color_bonus:
@@ -2974,11 +2989,11 @@ class EzPickApp:
                 bd_parts.append(f"Mazzo {sp.curve_bonus:+.0f}")
             if sp.synergy_bonus:
                 bd_parts.append(f"Sin {sp.synergy_bonus:+.0f}")
-            tip_txt = f"{self._card_display_name(card)} ({sp.grade} · {sp.total_score:.0f})\n" + " · ".join(bd_parts) + "\nClicca per vedere il testo completo in basso."
+            tip_txt = f"{self._card_display_name(card)} ({sp.grade} · {sp.total_score:.0f})\n" + " · ".join(bd_parts) + "\nClicca: copia nome negli appunti + mostra testo."
             ToolTip(row, tip_txt, delay_ms=650, timeout_ms=5000).attach_children()
 
         if scored:
-            self._inspect_pick(scored[0])
+            self._inspect_pick(scored[0], copy_name=False)
 
     def _render_pool(self) -> None:
         self._clear_list()
