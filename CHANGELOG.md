@@ -2,6 +2,16 @@
 
 Tutte le modifiche rilevanti di **ez-pick** seguono il [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-14
+
+### Added
+- **🎓 Modalità Professore (`PROF` — Coach tattico live in partita <2ms)**:
+  - **Mulligan Coach** (Turno 1): valuta subito la mano iniziale (terre + giocate turno 1–2) suggerendo KEEP o Mulligan.
+  - **Rilevatore Letale (`🏆 HAI LETALE!`)**: calcola danni garantiti sul board (inclusi Volanti vs Volare/Reach) + spari diretti in mano (`Transporter Malfunction`, `Plasma Cascade`) rispetto alle vite avversarie.
+  - **Allarme Contrattacco (`⚠️ OCCHIO AL CONTRATTACCO!`)**: ti avvisa prima di attaccare con tutti se l'avversario ha danni letali di ritorno sul board.
+  - **Lettura mano avversario & Stallo**: segnala quando l'avversario ha 0 carte in mano (combat sicuro 100%), quando tenere le terre extra per bluffare, quando hai Reach contro Volare, stallo da Deathtouch/doppio blocco e gara di grimorio (mill).
+- **Hotkey globale Mostra/Nascondi (`Ctrl+Shift+X` e `F9`)**: funziona da qualsiasi finestra (anche mentre giochi su MTG Arena!) senza interferire col classico `Ctrl+X` (Taglia) di Windows.
+
 ## [1.2.4] - 2026-12-14
 
 ### Fixed

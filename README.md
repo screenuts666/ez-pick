@@ -10,9 +10,9 @@ Overlay leggero e istantaneo (<1 ms) per **Magic: The Gathering Arena** (Draft &
   - **Segnali dal Tavolo (`📡 COLORE APERTO`)**: nei pick 4–10 del Pack 1 confronta le carte rimaste col loro `ALSA` su 17Lands per segnalarti quali colori sono aperti.
   - Calcola dinamicamente i buchi di curva (`2-drop`, `3-drop`, `stop 5+`), numero di creature, rimozioni, fixing e splash intelligenti.
   - **Barra `STRATEGIA: AUTO | W U B R G`** per forzare/bloccare con 1 click la combinazione di colori scelta.
-- **Deck Tracker live in partita (`MATCH`)**: legge la tua lista da Arena, calcola in tempo reale le carte rimaste nel grimorio e le **probabilità `%` di pescare Terra / Creatura / Rimozione** (più carte viste dell'avversario e pulizia automatica a fine match).
-- **Preferenze persistenti (`config.json`)**: salva posizione (anche multi-monitor), dimensioni, opacità, lingua `IT/EN` e `PIN`.
-- **Auto-Deckbuilder da 40 carte (`MAZZO`)**: seleziona le 23 magie migliori + 17 terre base proporzionate ai simboli di mana + tagli sideboard.
+- **Deck Tracker & 🎓 Modalità Professore (`MATCH`)**: legge la tua lista da Arena, calcola le carte rimaste nel grimorio e le **probabilità `%` di pescare Terra / Creatura / Rimozione**, e fornisce coaching tattico istantaneo (<2 ms) su **Mulligan, Letale (board + spari), Pericolo Contrattacco, 0 carte avversario, stallo e bluff terre**.
+- **Hotkey globale (`Ctrl+Shift+X` o `F9`)**: mostra/nasconde `ez-pick` all'istante da qualsiasi finestra (anche mentre giochi su MTG Arena!) senza interferire col `Ctrl+X` di Windows.
+- **Auto-Deckbuilder Pro da 40 carte (`MAZZO`)**: supporto nativo **mana ibrido**, valutazione *win-rate-first*, manabase Karsten (`10/7` / `9/8`), ordinamento **`Mana → Colore`** / **`Colore → Mana`** e **click-to-copy** su ogni carta per `Ctrl+V` su Arena.
 - **Tooltip temporizzati & Avvio automatico con MTG Arena (`AUTO-ARENA`)**: l'eseguibile `ez-pick.exe --auto` parte in silenzio con Windows, **appare appena apri MTGA** e **si nasconde appena chiudi MTGA**.
 
 ## Requisito su MTG Arena

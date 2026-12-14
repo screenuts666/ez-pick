@@ -35,7 +35,7 @@ from tkinter import ttk
 # ---------------------------------------------------------------------------
 
 APP_NAME = "ez-pick"
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.3.0"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -208,7 +208,7 @@ def load_user_config() -> Dict[str, Any]:
     defaults: Dict[str, Any] = {
         "x": 20, "y": 40, "w": 455, "h": 760,
         "alpha": 94, "italian_names": False, "pinned": True,
-        "view_mode": "AUTO", "sort_mode": "MANA_COLOR",
+        "view_mode": "AUTO", "sort_mode": "MANA_COLOR", "show_prof": True,
     }
     try:
         if os.path.exists(CONFIG_PATH):
@@ -244,6 +244,64 @@ def save_user_config(cfg: Dict[str, Any]) -> None:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+
+class GlobalHotkeyListener:
+    """
+    Zero-CPU Win32 system-wide hotkey listener (works even while MTG Arena has focus!).
+    Registers Ctrl+Shift+X and F9 to toggle ez-pick visibility without breaking Ctrl+X Cut.
+    """
+    MOD_CONTROL = 0x0002
+    MOD_SHIFT = 0x0004
+    MOD_NOREPEAT = 0x4000
+    WM_HOTKEY = 0x0312
+    WM_QUIT = 0x0012
+    VK_X = 0x58
+    VK_F9 = 0x78
+
+    def __init__(self, on_toggle) -> None:
+        self.on_toggle = on_toggle
+        self._thread_id: Optional[int] = None
+        self.registered: List[str] = []
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        if sys.platform == "win32":
+            self._thread.start()
+
+    def stop(self) -> None:
+        if sys.platform == "win32" and self._thread_id:
+            try:
+                ctypes.windll.user32.PostThreadMessageW(self._thread_id, self.WM_QUIT, 0, 0)
+            except Exception:
+                pass
+
+    def _run(self) -> None:
+        try:
+            u32 = ctypes.windll.user32
+            k32 = ctypes.windll.kernel32
+            self._thread_id = int(k32.GetCurrentThreadId())
+            # Register Ctrl+Shift+X (ID=1) and F9 (ID=2)
+            if u32.RegisterHotKey(None, 1, self.MOD_CONTROL | self.MOD_SHIFT | self.MOD_NOREPEAT, self.VK_X):
+                self.registered.append("Ctrl+Shift+X")
+            if u32.RegisterHotKey(None, 2, self.MOD_NOREPEAT, self.VK_F9):
+                self.registered.append("F9")
+            msg = wintypes.MSG()
+            while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == self.WM_HOTKEY:
+                    try:
+                        self.on_toggle()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        finally:
+            try:
+                u32 = ctypes.windll.user32
+                u32.UnregisterHotKey(None, 1)
+                u32.UnregisterHotKey(None, 2)
+            except Exception:
+                pass
 
 
 def disable_window_maximize(tk_root: tk.Tk) -> None:
@@ -2115,6 +2173,193 @@ class LogWatcher:
 
 
 # ---------------------------------------------------------------------------
+# 🎓 Match Professor — Real-Time Tactical Coaching Engine (<2ms, zero LLM lag)
+# ---------------------------------------------------------------------------
+
+class MatchProfessor:
+    """Analyzes live board state, hand, life totals, and deck outs to give instant tactical tips."""
+
+    def __init__(self, db: CardDatabase, scorer: DraftScorer) -> None:
+        self.db = db
+        self.scorer = scorer
+
+    def _direct_face_damage(self, card: CardInfo) -> int:
+        if card.is_land or card.is_creature:
+            return 0
+        t = card.text_en.lower()
+        m = re.search(r"deals (\d+) damage to (?:any target|each opponent|target player|target opponent)", t)
+        return int(m.group(1)) if m else 0
+
+    def _has_kw(self, card: CardInfo, kw: str) -> bool:
+        return kw in card.text_en.lower()
+
+    def advise(
+        self,
+        watcher: "LogWatcher",
+        my_hand: List[CardInfo],
+        my_bf_objs: List[Tuple[CardInfo, bool, int, int]],   # (card, tapped, power, toughness)
+        opp_bf_objs: List[Tuple[CardInfo, bool, int, int]],
+        rem_deck: Dict[int, int],
+        rem_total: int,
+    ) -> Tuple[str, str, List[str]]:
+        """Returns (headline_badge, accent_color, tips_list)."""
+        my_seat = watcher.my_seat
+        opp_seat = 2 if my_seat == 1 else (1 if my_seat == 2 else None)
+        my_life = watcher.player_life.get(my_seat, 20) if my_seat else 20
+        opp_life = watcher.player_life.get(opp_seat, 20) if opp_seat else 20
+        turn_n = int(watcher.turn_info.get("turnNumber") or 1)
+        phase = str(watcher.turn_info.get("phase", ""))
+        is_my_turn = (watcher.turn_info.get("activePlayer") == my_seat)
+
+        # Count opponent hand, libraries, lands & open mana
+        opp_hand_cnt = 0
+        opp_lib_cnt = 0
+        my_lib_cnt = rem_total
+        for z in watcher.zones.values():
+            zt = z.get("type", "")
+            owner = z.get("ownerSeatId")
+            ids = z.get("objectInstanceIds", [])
+            if zt == "ZoneType_Hand" and owner == opp_seat:
+                opp_hand_cnt = len(ids)
+            elif zt == "ZoneType_Library" and owner == opp_seat:
+                opp_lib_cnt = len(ids)
+            elif zt == "ZoneType_Library" and owner == my_seat and not my_lib_cnt:
+                my_lib_cnt = len(ids)
+
+        my_lands_total = sum(1 for c, _, _, _ in my_bf_objs if c.is_land)
+        my_open_mana = sum(1 for c, tap, _, _ in my_bf_objs if c.is_land and not tap)
+        opp_open_mana = sum(1 for c, tap, _, _ in opp_bf_objs if c.is_land and not tap)
+
+        my_creas = [(c, tap, p, th) for c, tap, p, th in my_bf_objs if c.is_creature]
+        opp_creas = [(c, tap, p, th) for c, tap, p, th in opp_bf_objs if c.is_creature]
+
+        tips: List[str] = []
+        badge = "🎓 PROFESSORE · ANALISI LIVE"
+        accent = "#38bdf8"  # cyan default
+
+        # 1) Opening Hand / Mulligan Coach (Turn 1, 0 lands played yet)
+        if turn_n == 1 and my_lands_total == 0 and 5 <= len(my_hand) <= 7:
+            hand_lands = sum(1 for c in my_hand if c.is_land)
+            early_plays = sum(1 for c in my_hand if not c.is_land and c.cmc <= 2)
+            if hand_lands <= 1:
+                badge, accent = "🎓 PROF · ⚠️ VALUTA MULLIGAN", "#f87171"
+                tips.append(f"Solo {hand_lands} terra in mano su {len(my_hand)} carte: altissimo rischio mana-screw, meglio Mulligan!")
+            elif hand_lands >= 5:
+                badge, accent = "🎓 PROF · ⚠️ TROPPE TERRE", "#f87171"
+                tips.append(f"{hand_lands} terre su {len(my_hand)} carte: troppo rischio flood, valuta Mulligan!")
+            elif early_plays >= 1:
+                badge, accent = "🎓 PROF · ✅ MANO SOLIDA (KEEP!)", "#34d399"
+                tips.append(f"Mano bilanciata ({hand_lands} terre + {early_plays} giocate turno 1–2): tieni sicuro!")
+            else:
+                badge, accent = "🎓 PROF · 🟡 KEEP PRUDENTE", "#fbbf24"
+                tips.append(f"{hand_lands} terre ma nessun drop ≤2: tieni solo se hai buoni turni 3–4 o sei on the draw.")
+            return badge, accent, tips
+
+        # 2) Direct Burn in Hand Lethal Check
+        burn_cards = [(c, self._direct_face_damage(c)) for c in my_hand if self._direct_face_damage(c) > 0]
+        burn_cards.sort(key=lambda x: (x[0].cmc, -x[1]))
+        castable_burn = 0
+        mana_rem = my_open_mana
+        burn_names = []
+        for c, dmg in burn_cards:
+            if c.cmc <= mana_rem:
+                castable_burn += dmg
+                mana_rem -= c.cmc
+                burn_names.append(c.name_en)
+
+        if castable_burn >= opp_life and opp_life > 0:
+            badge, accent = "🎓 PROF · 🏆 LETALE DI SPARO!", "#f5c542"
+            tips.append(f"VINCI ORA: {' + '.join(burn_names)} fanno {castable_burn} danni diretti in faccia (lui è a {opp_life})!")
+            return badge, accent, tips
+
+        # 3) Combat Lethal Estimate (on YOUR turn before/during combat)
+        my_ready = [(c, p, th) for c, tap, p, th in my_creas if not tap and p > 0]
+        opp_blockers = [(c, p, th) for c, tap, p, th in opp_creas if not tap]
+        opp_air_blockers = sum(1 for c, _, _ in opp_blockers if self._has_kw(c, "flying") or self._has_kw(c, "reach"))
+        opp_ground_blockers = len(opp_blockers)
+
+        my_flyers = sorted([p for c, p, _ in my_ready if self._has_kw(c, "flying")], reverse=True)
+        my_ground = sorted([p for c, p, _ in my_ready if not self._has_kw(c, "flying")], reverse=True)
+
+        # Conservative guaranteed unblocked damage: assume opp blocks your biggest creatures
+        unblocked_air = sum(my_flyers[opp_air_blockers:]) if opp_air_blockers < len(my_flyers) else 0
+        rem_ground_blk = max(0, opp_ground_blockers - min(len(my_flyers), opp_air_blockers))
+        unblocked_ground = sum(my_ground[rem_ground_blk:]) if rem_ground_blk < len(my_ground) else 0
+        guaranteed_combat = unblocked_air + unblocked_ground
+
+        if is_my_turn and phase in ("Phase_Main1", "Phase_Combat") and (guaranteed_combat + castable_burn) >= opp_life and opp_life > 0 and my_ready:
+            badge, accent = "🎓 PROF · 🏆 HAI LETALE SUL BOARD!", "#f5c542"
+            if castable_burn > 0:
+                tips.append(f"Attacca con tutti ({guaranteed_combat}+ danni garantiti contro {opp_ground_blockers} bloccanti) + {'/'.join(burn_names)} ({castable_burn}) = GG!")
+            else:
+                tips.append(f"Attacca con tutti: passano almeno {guaranteed_combat} danni contro i suoi {opp_ground_blockers} bloccanti (lui ha {opp_life} vite)!")
+            if opp_hand_cnt > 0 and opp_open_mana >= 2:
+                tips.append(f"Attenzione: ha {opp_hand_cnt} carte e {opp_open_mana} mana aperto (possibile trick/rimozione).")
+            return badge, accent, tips
+
+        # 4) Crackback / Counter-Attack Danger Alarm!
+        opp_total_pwr = sum(p for _, _, p, _ in opp_creas if p > 0)
+        opp_fly_pwr = sum(p for c, _, p, _ in opp_creas if p > 0 and self._has_kw(c, "flying"))
+        my_reach_fly = sum(1 for c, tap, _, _ in my_creas if not tap and (self._has_kw(c, "flying") or self._has_kw(c, "reach")))
+
+        if is_my_turn and opp_total_pwr >= my_life and my_life > 0 and opp_creas:
+            badge, accent = "🎓 PROF · ⚠️ OCCHIO AL CONTRATTACCO!", "#f87171"
+            tips.append(f"NON attaccare con tutti: lui ha {opp_total_pwr} danni sul board e tu sei a {my_life} vite — tieni bloccanti indietro!")
+        elif not is_my_turn and opp_total_pwr >= my_life and my_life <= 10 and opp_creas:
+            badge, accent = "🎓 PROF · 🛡️ DIFESA CRITICA", "#f87171"
+            tips.append(f"Sei a {my_life} vite contro {opp_total_pwr} danni sul board: blocca le minacce più grosse per sopravvivere al turno!")
+
+        # 5) Reach vs Flyer reminder
+        if opp_fly_pwr >= 3 and my_reach_fly > 0:
+            tips.append(f"🏹 Tieni stappato il tuo Reach/Volare: ferma i {opp_fly_pwr} danni volanti dell'avversario!")
+
+        # 6) Opponent Hand Read (0 cards = safe!)
+        if turn_n >= 3:
+            if opp_hand_cnt == 0:
+                if accent == "#38bdf8":
+                    badge, accent = "🎓 PROF · ✅ COMBAT SICURO (0 MANO)", "#34d399"
+                tips.append("Avversario a 0 carte in mano: NIENTE combat trick o counter! Blocchi e rimozioni sono sicuri al 100%.")
+            elif opp_hand_cnt >= 2 and opp_open_mana >= 2:
+                tips.append(f"Occhio: ha {opp_hand_cnt} carte e {opp_open_mana} mana aperto — non fare doppi blocchi rischiosi se non serve.")
+
+        # 7) Board Stall / Deathtouch / Outs Coach
+        opp_has_dt = any(self._has_kw(c, "deathtouch") for c, _, _ in opp_blockers)
+        my_max_p = max((p for _, p, _ in my_ready), default=0)
+        opp_max_th = max((th for _, _, th in opp_blockers), default=0)
+        if is_my_turn and my_ready and opp_blockers and (opp_has_dt or (my_max_p <= opp_max_th and len(opp_blockers) >= 2)):
+            rem_outs = sum(cnt for g, cnt in rem_deck.items() if self.scorer.is_removal(self.db.get(g)))
+            out_pct = (rem_outs / rem_total * 100.0) if rem_total > 0 else 0.0
+            why = "ha Deathtouch stappato" if opp_has_dt else "può fare doppio blocco favorevole"
+            tips.append(f"🛡️ Board stallato ({why}): evita attacchi a vuoto, aspetta rimozioni ({rem_outs} nel mazzo · {out_pct:.0f}%).")
+
+        # 8) Hold Extra Land for Bluff
+        hand_lands = [c for c in my_hand if c.is_land]
+        max_hand_cmc = max((c.cmc for c in my_hand if not c.is_land), default=0)
+        if is_my_turn and my_lands_total >= 6 and hand_lands and max_hand_cmc <= my_lands_total:
+            tips.append(f"💡 Hai già {my_lands_total} terre in campo: tieni la terra in mano per bluffare una rimozione (o per Landfall/scarto)!")
+
+        # 9) Instant Removal Discipline
+        inst_rems = [c.name_en for c in my_hand if "Instant" in c.types and self.scorer.is_removal(c)]
+        if is_my_turn and phase == "Phase_Main1" and inst_rems:
+            tips.append(f"⚡ Hai rimozione Instant ({inst_rems[0]}): se non serve per attaccare ora, tienila open per il turno avversario!")
+
+        # 10) Mill / Deck-Out Race in Late Game
+        if opp_lib_cnt > 0 and my_lib_cnt > 0 and min(opp_lib_cnt, my_lib_cnt) <= 15:
+            if opp_lib_cnt < my_lib_cnt:
+                tips.append(f"📚 Gara di grimorio a tuo favore: lui ha solo {opp_lib_cnt} carte rimaste (tu {my_lib_cnt})!")
+            elif my_lib_cnt < opp_lib_cnt:
+                tips.append(f"⏳ Attento al mazzo: ti restano {my_lib_cnt} carte (lui {opp_lib_cnt}), non pescare a vuoto!")
+
+        if not tips:
+            if is_my_turn:
+                tips.append("Sviluppa il board in curva: gioca le creature dopo il combattimento se non hanno Rapidità o effetti di attacco.")
+            else:
+                tips.append(f"Turno avversario: valuta bene i blocchi (sei a {my_life} vite, lui a {opp_life}).")
+
+        return badge, accent, tips[:3]
+
+
+# ---------------------------------------------------------------------------
 # Dark-Themed Timed ToolTip (550ms show delay, 5.5s auto-hide, screen-clamped)
 # ---------------------------------------------------------------------------
 
@@ -2250,6 +2495,7 @@ class EzPickApp:
     def __init__(self, auto_watch_arena: bool = False) -> None:
         self.auto_watch_arena = auto_watch_arena
         self._window_visible = True
+        self._manually_hidden = False
         self._mtga_was_running = is_mtga_running()
         self._mtga_absent_streak = 0
         self._save_cfg_after: Optional[str] = None
@@ -2276,6 +2522,7 @@ class EzPickApp:
         self.pinned = tk.BooleanVar(value=bool(self.cfg.get("pinned", True)))
         self.omni_mode = tk.BooleanVar(value=False)
         self.italian_names = tk.BooleanVar(value=bool(self.cfg.get("italian_names", False)))
+        self.show_prof = tk.BooleanVar(value=bool(self.cfg.get("show_prof", True)))
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         saved_mode = str(self.cfg.get("view_mode", "AUTO"))
         self.view_mode = tk.StringVar(value=saved_mode if saved_mode in ("AUTO", "DRAFT", "POOL", "MAZZO", "MATCH") else "AUTO")
@@ -2291,7 +2538,12 @@ class EzPickApp:
         self.db = CardDatabase()
         self.stats = SeventeenLandsClient()
         self.scorer = DraftScorer(self.db, self.stats)
+        self.professor = MatchProfessor(self.db, self.scorer)
         self.watcher = LogWatcher(LOG_PATH)
+
+        # Global Show/Hide Hotkeys (Ctrl+Shift+X and F9 — works even when Arena is focused!)
+        self.hotkeys = GlobalHotkeyListener(on_toggle=lambda: self.root.after(0, self.toggle_visibility))
+        self.hotkeys.start()
 
         self.current_scored: List[ScoredPick] = []
         self.current_pool: Dict[str, Any] = {}
@@ -2308,14 +2560,31 @@ class EzPickApp:
         self.root.after(150, self._tick)
         self.root.after(1500, self._check_arena_presence)
 
+    def toggle_visibility(self) -> None:
+        """Triggered globally by Ctrl+Shift+X or F9 (even while playing MTG Arena!)."""
+        if self._window_visible:
+            ToolTip.hide_active()
+            self.root.withdraw()
+            self._window_visible = False
+            self._manually_hidden = True
+        else:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", self.pinned.get())
+            self._window_visible = True
+            self._manually_hidden = False
+            self.refresh_ui()
+
     def _check_arena_presence(self) -> None:
         running = is_mtga_running()
         if running:
             self._mtga_absent_streak = 0
             if not self._mtga_was_running:
+                self._manually_hidden = False
                 if not self.db.cards:
                     self.db = CardDatabase()
                     self.scorer = DraftScorer(self.db, self.stats)
+                    self.professor = MatchProfessor(self.db, self.scorer)
                 if self.auto_watch_arena and not self._window_visible:
                     self.root.deiconify()
                     self.root.lift()
@@ -2325,9 +2594,9 @@ class EzPickApp:
             self._mtga_was_running = True
         else:
             self._mtga_absent_streak += 1
-            # Require 3 consecutive checks (~6s) without MTGA.exe before hiding/clearing
             if self._mtga_absent_streak >= 3 and self._mtga_was_running:
                 self._mtga_was_running = False
+                self._manually_hidden = False
                 self.watcher.clear_match_state()
                 if self.auto_watch_arena and self._window_visible:
                     self.root.withdraw()
@@ -2361,13 +2630,15 @@ class EzPickApp:
         self.lbl_status.pack(side="left", padx=(6, 0))
 
         top_tips = {
-            "PIN": "Sempre in primo piano: mantiene ez-pick sopra la finestra di MTG Arena.",
+            "PIN": "Sempre in primo piano: mantiene ez-pick sopra MTG Arena. Usa Ctrl+Shift+X o F9 per mostrare/nascondere l'app al volo!",
             "OMNI": "Modalità Omniscience Draft: magie dalla mano gratis (premia peschini, counter e bombe enormi; terre voto F).",
             "IT": "Lingua carte: alterna nomi e testi tra Italiano e Inglese dal database locale di Arena.",
+            "PROF": "Modalità Professore (Coach live in partita): rileva letale, pericolo contrattacco, mulligan, stallo, bluff terra e 0 carte avversario.",
             "AUTO-ARENA": "Avvio automatico con Arena: parte in silenzio con Windows, appare appena apri MTGA e si nasconde quando lo chiudi.",
         }
         for txt, var, col, cmd in (
             ("PIN", self.pinned, "#2563eb", self._toggle_pin),
+            ("PROF", self.show_prof, "#d97706", self._on_prof_toggle),
             ("OMNI", self.omni_mode, "#9333ea", self.refresh_ui),
             ("IT", self.italian_names, "#0f766e", self._on_lang_toggle),
             ("AUTO-ARENA", self.autostart_var, "#16a34a", self._toggle_autostart),
@@ -2557,6 +2828,7 @@ class EzPickApp:
             self.cfg["pinned"] = bool(self.pinned.get())
             self.cfg["view_mode"] = str(self.view_mode.get())
             self.cfg["sort_mode"] = str(self.sort_mode.get())
+            self.cfg["show_prof"] = bool(self.show_prof.get())
             save_user_config(self.cfg)
         except Exception:
             pass
@@ -2581,7 +2853,12 @@ class EzPickApp:
 
     def _on_close(self) -> None:
         self._persist_config_now()
+        self.hotkeys.stop()
         self.root.destroy()
+
+    def _on_prof_toggle(self) -> None:
+        self._persist_config_now()
+        self.refresh_ui()
 
     def _on_alpha_change(self, val: str) -> None:
         self.root.attributes("-alpha", float(val) / 100.0)
@@ -2826,7 +3103,7 @@ class EzPickApp:
             pass
 
     def refresh_ui(self) -> None:
-        self.lbl_17l.config(text=self.stats.status_text)
+        self.lbl_17l.config(text=f"{self.stats.status_text}  ·  Ctrl+Shift+X / F9 nascondi")
         log_ok = "Log OK" if self.watcher.detailed_logs is not False else "⚠ Attiva Log Dettagliati!"
         self.lbl_status.config(
             text=f"{log_ok} · DB {len(self.db.cards)}",
@@ -3208,6 +3485,8 @@ class EzPickApp:
         my_hand: List[CardInfo] = []
         my_bf: List[Tuple[CardInfo, bool, str]] = []
         opp_bf: List[Tuple[CardInfo, bool, str]] = []
+        my_bf_prof: List[Tuple[CardInfo, bool, int, int]] = []
+        opp_bf_prof: List[Tuple[CardInfo, bool, int, int]] = []
         lib_count = 0
 
         for z in w.zones.values():
@@ -3228,11 +3507,35 @@ class EzPickApp:
                         continue
                     c = self.db.get(int(obj["grpId"]))
                     tapped = bool(obj.get("isTapped"))
-                    pt = f"{obj['power'].get('value')}/{obj['toughness'].get('value')}" if ("power" in obj and "toughness" in obj) else ""
+                    p_val = int(obj["power"].get("value", 0)) if "power" in obj else 0
+                    th_val = int(obj["toughness"].get("value", 0)) if "toughness" in obj else 0
+                    pt = f"{p_val}/{th_val}" if ("power" in obj and "toughness" in obj) else ""
                     if obj.get("controllerSeatId") == my_seat:
                         my_bf.append((c, tapped, pt))
+                        my_bf_prof.append((c, tapped, p_val, th_val))
                     else:
                         opp_bf.append((c, tapped, pt))
+                        opp_bf_prof.append((c, tapped, p_val, th_val))
+
+        # 🎓 Live Match Professor Coaching Box (instant <2ms tactical advice!)
+        if self.show_prof.get():
+            p_badge, p_accent, p_tips = self.professor.advise(
+                w, my_hand, my_bf_prof, opp_bf_prof, rem_deck, rem_total or lib_count
+            )
+            prof_box = tk.Frame(
+                self.list_frame, bg="#151b29", highlightbackground=p_accent,
+                highlightthickness=1, pady=5, padx=8
+            )
+            prof_box.pack(fill="x", padx=6, pady=(5, 3))
+            tk.Label(
+                prof_box, text=p_badge, bg="#151b29", fg=p_accent,
+                font=("Segoe UI", 8, "bold"), anchor="w"
+            ).pack(fill="x")
+            for t_line in p_tips:
+                tk.Label(
+                    prof_box, text=f"• {t_line}", bg="#151b29", fg="#e2e8f0",
+                    font=("Segoe UI", 8), anchor="w", justify="left", wraplength=410
+                ).pack(fill="x", pady=(1, 0))
 
         def section(title: str, fg: str = "#93c5fd"):
             tk.Label(self.list_frame, text=title, bg="#181c29", fg=fg, font=("Segoe UI", 8, "bold"), anchor="w", padx=8, pady=3).pack(fill="x", pady=(6, 2))
