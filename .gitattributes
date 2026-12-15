@@ -1,0 +1,13 @@
+# Consistent line endings across Windows & Linux CI (prevents CRLF/LF warnings)
+* text=auto eol=lf
+
+# Windows batch scripts require CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files
+*.exe binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.mtga binary
