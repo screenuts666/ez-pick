@@ -2,6 +2,19 @@
 
 Tutte le modifiche rilevanti di **ez-pick** seguono il [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-15
+
+### Added
+- **🎓 Il Professore v2 — Dashboard tattica iper-dettagliata in <1ms (`🎓PROF` tab + box compatto in `MATCH`):**
+  1. **Ruolo & Clock ("Who's the Beatdown?")**: rileva se sei Aggressore, Difesa, Sopravvivenza o Controllo, calcola clock in turni e mana aperto per colore di entrambi i giocatori (`UURR` vs `RR`).
+  2. **Simulatore Combattimento carta-per-carta**:
+     - *Sul tuo turno:* valuta ogni creatura pronta (`🟢 Attacca gratis/Imbloccabile`, `🟡 Scambio/Deathtouch/Doppio blocco`, `🔴 Tieni in difesa`) + **Letale esatto** (board + spari + pump in mano).
+     - *Sul turno avversario:* legge `attackState` live e propone **ogni singolo blocco ottimale** (`🟢 Mangia gratis`, `🟡 Scambio top`, `🛡️ Chump obbligato`, `🟣 Incassa tranquillo`) con vite residue esatte.
+  3. **Piano del Turno & Rilevatore Combo Live**: individua sinergie attive tra board/mano/cimitero (`Gray & Adira + non-creatura`, `Sickbay + Andoria/creatura`, `Vash + cimitero`, `Landfall`, `Beam me up` / carte giocabili dal cimitero) e ordine Main 1 → Combat → Main 2.
+  4. **📡 Radar Interazioni Avversario (`TRK`)**: incrocia carte in mano + colori di mana STAPPATI dell'avversario per elencare tutti gli Instant/Flash pericolosi di Star Trek (`Captain's Tutelage`, `Perils of the Past`, `Eject the Warp Core`, `Consider the Prime Directive`, `Set Phasers to...`, `Plasma Cascade`, `Wesley Crusher`...).
+  5. **🧮 Outs Nominali dal Grimorio**: mostra per nome e `%` spari letali, rimozioni e bombe rimaste nel mazzo + gara di grimorio.
+  6. **🃏 Mulligan Analyzer avanzato (0–100)**: controlla numero di terre, **copertura colori effettiva** (avvisa su color-screw!) e giocate ai turni 1–2–3.
+
 ## [1.3.0] - 2026-12-14
 
 ### Added

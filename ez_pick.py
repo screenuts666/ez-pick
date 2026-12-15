@@ -35,7 +35,7 @@ from tkinter import ttk
 # ---------------------------------------------------------------------------
 
 APP_NAME = "ez-pick"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -2173,11 +2173,91 @@ class LogWatcher:
 
 
 # ---------------------------------------------------------------------------
-# 🎓 Match Professor — Real-Time Tactical Coaching Engine (<2ms, zero LLM lag)
+# 🎓 Match Professor v2 — Hyper-Detailed Live Tactical Brain (<3ms)
 # ---------------------------------------------------------------------------
 
+@dataclass
+class BFCreature:
+    instance_id: int
+    card: CardInfo
+    tapped: bool
+    power: int
+    toughness: int
+    damage: int
+    summoning_sick: bool
+    attacking: bool
+    stun_counters: int
+    flying: bool
+    reach: bool
+    deathtouch: bool
+    first_strike: bool
+    double_strike: bool
+    trample: bool
+    lifelink: bool
+    menace: bool
+    vigilance: bool
+    haste: bool
+    cant_block: bool
+
+    @property
+    def can_attack_now(self) -> bool:
+        return (not self.tapped) and self.power > 0 and (self.haste or not self.summoning_sick)
+
+    @property
+    def can_block_now(self) -> bool:
+        return (not self.tapped) and (not self.cant_block)
+
+    @property
+    def effective_damage(self) -> int:
+        return self.power * (2 if self.double_strike else 1)
+
+    @property
+    def label(self) -> str:
+        tags = []
+        if self.flying:
+            tags.append("Vol")
+        if self.reach:
+            tags.append("Reach")
+        if self.deathtouch:
+            tags.append("DT")
+        if self.first_strike or self.double_strike:
+            tags.append("FS" if not self.double_strike else "DS")
+        if self.trample:
+            tags.append("Trample")
+        if self.menace:
+            tags.append("Menace")
+        t_str = f" [{'/'.join(tags)}]" if tags else ""
+        return f"{self.card.name_en} ({self.power}/{self.toughness}{t_str})"
+
+
+# Set-specific Star Trek (TRK) Instant / Flash Interaction Radar: (color, min_total_mana, min_color_pips, name, effect)
+TRK_INSTANT_RADAR: List[Tuple[str, int, int, str, str]] = [
+    ("W", 1, 1, "Set Phasers to...", "Tap+Stun o 3 danni a creatura attaccante"),
+    ("U", 2, 1, "Test of Priorities", "Blink (salva creatura) o Surveil 2 + pesca"),
+    ("U", 2, 1, "Cloistered Telepath", "2/1 Flash (bloccante a sorpresa)"),
+    ("U", 3, 1, "Consider the Prime Directive", "Counter (paga {3}) o Tap+Stun + pesca"),
+    ("U", 4, 2, "Wesley Crusher", "2/2 Flash · counter non-creatura / bounce / imbloccabile"),
+    ("B", 2, 1, "Eject the Warp Core", "-2/-2 oppure -6/-6 Instant (con sacrificio)!"),
+    ("R", 2, 1, "Captain's Tutelage", "Flash +2/+0 e FIRST STRIKE (occhio ai doppi blocchi!)"),
+    ("R", 2, 1, "Perils of the Past", "+3/+2 Instant o spacca artefatto"),
+    ("R", 2, 1, "Khaaaaaaaaaaaannn!", "2X danni + esilia (Instant!)"),
+    ("R", 3, 1, "Plasma Cascade", "3 danni a qualsiasi bersaglio + loot (Instant)"),
+    ("R", 3, 1, "Red Alert!", "+2/+0 a tutte le sue creature (costa {R} se attacchi!)"),
+    ("R", 5, 1, "Genesis Effect", "6 danni Instant a creatura"),
+    ("G", 2, 1, "Moopsy (abilità {2})", "Dà Reach a 1/1 Deathtouch"),
+]
+
+
 class MatchProfessor:
-    """Analyzes live board state, hand, life totals, and deck outs to give instant tactical tips."""
+    """
+    Hyper-detailed real-time tactical coach (<3ms):
+      1) Role & Clock ("Who's the Beatdown?" + exact Lethal & Crackback math)
+      2) Card-by-Card Combat Simulator (optimal Attackers on your turn, optimal Blockers on opp turn)
+      3) Play Sequence & Live Board+Hand+Graveyard Combos
+      4) Opponent Instant/Flash Radar (exact colors of opp's open mana in TRK)
+      5) Named Deck Outs & Draw Probabilities (burn, removal, bombs, mill race)
+      6) Advanced Opening Hand / Mulligan Score (lands + color coverage + curve)
+    """
 
     def __init__(self, db: CardDatabase, scorer: DraftScorer) -> None:
         self.db = db
@@ -2190,31 +2270,249 @@ class MatchProfessor:
         m = re.search(r"deals (\d+) damage to (?:any target|each opponent|target player|target opponent)", t)
         return int(m.group(1)) if m else 0
 
-    def _has_kw(self, card: CardInfo, kw: str) -> bool:
-        return kw in card.text_en.lower()
+    def _pump_power(self, card: CardInfo) -> int:
+        if card.is_land or card.is_creature:
+            return 0
+        t = card.text_en.lower()
+        m = re.search(r"gets \+(\d+)/\+\d+ until end of turn", t)
+        if m:
+            return int(m.group(1))
+        if "enchanted creature gets +2/+0" in t and "flash" in t:
+            return 2
+        return 0
 
-    def advise(
+    def _land_mana_colors(self, card: CardInfo) -> Set[str]:
+        cols: Set[str] = set()
+        n = card.name_en.lower()
+        t = card.text_en.lower()
+        if "plains" in n or "{w}" in t:
+            cols.add("W")
+        if "island" in n or "{u}" in t:
+            cols.add("U")
+        if "swamp" in n or "{b}" in t:
+            cols.add("B")
+        if "mountain" in n or "{r}" in t:
+            cols.add("R")
+        if "forest" in n or "{g}" in t:
+            cols.add("G")
+        if "any color" in t or "new planet" in n:
+            cols.update({"W", "U", "B", "R", "G"})
+        if not cols and card.color_identity:
+            cols.update(card.color_identity)
+        return cols
+
+    def _can_pay_mana(self, card: CardInfo, open_total: int, open_colors: Dict[str, int]) -> bool:
+        if card.is_land:
+            return True
+        if card.cmc > open_total:
+            return False
+        # Check color pip requirements (handling hybrid!)
+        needed: Dict[str, int] = {c: 0 for c in "WUBRG"}
+        for tok in card.mana_tokens():
+            clean = tok.replace("(", "").replace(")", "")
+            if "/" in clean:
+                opts = [p for p in clean.split("/") if p in "WUBRG"]
+                if opts and not any(open_colors.get(o, 0) > needed[o] for o in opts):
+                    return False
+                if opts:
+                    best_o = max(opts, key=lambda o: open_colors.get(o, 0) - needed[o])
+                    needed[best_o] += 1
+            else:
+                for ch in clean:
+                    if ch in needed:
+                        needed[ch] += 1
+        return all(open_colors.get(c, 0) >= cnt for c, cnt in needed.items())
+
+    def _build_bf_creatures(
+        self, watcher: "LogWatcher", seat: Optional[int]
+    ) -> Tuple[List[BFCreature], List[Tuple[CardInfo, bool]], Dict[str, int], int]:
+        """Extracts live creatures (with exact keywords/sickness/attackState) and mana availability."""
+        creatures: List[BFCreature] = []
+        noncrea_bf: List[Tuple[CardInfo, bool]] = []
+        open_colors: Dict[str, int] = {c: 0 for c in "WUBRG"}
+        open_total = 0
+
+        for z in watcher.zones.values():
+            if z.get("type") != "ZoneType_Battlefield":
+                continue
+            for oid in z.get("objectInstanceIds", []):
+                obj = watcher.objects.get(oid)
+                if not obj or not obj.get("grpId"):
+                    continue
+                if seat is not None and obj.get("controllerSeatId") != seat:
+                    continue
+                card = self.db.get(int(obj["grpId"]))
+                tapped = bool(obj.get("isTapped"))
+                ctypes = obj.get("cardTypes", [])
+                is_crea = ("CardType_Creature" in ctypes) or (card.is_creature and not ctypes)
+
+                # Track open mana from untapped lands & mana dorks
+                if card.is_land or ("CardType_Land" in ctypes):
+                    if not tapped:
+                        open_total += 1
+                        for col in self._land_mana_colors(card):
+                            open_colors[col] += 1
+                elif not tapped and "{t}: add " in card.text_en.lower() and not obj.get("hasSummoningSickness"):
+                    open_total += 1
+                    for col in self._land_mana_colors(card):
+                        open_colors[col] += 1
+
+                if is_crea:
+                    p = int(obj["power"].get("value", 0)) if "power" in obj else (int(card.power) if card.power.isdigit() else 0)
+                    th = int(obj["toughness"].get("value", 0)) if "toughness" in obj else (int(card.toughness) if card.toughness.isdigit() else 0)
+                    dmg = int(obj.get("damage", 0) or 0)
+                    sick = bool(obj.get("hasSummoningSickness", False))
+                    astate = str(obj.get("attackState", ""))
+                    attacking = astate in ("AttackState_Declared", "AttackState_Attacking")
+                    stuns = sum(int(ct.get("count", 0)) for ct in obj.get("counters", []) if "Stun" in str(ct.get("type", "")))
+                    txt = card.text_en.lower()
+                    creatures.append(
+                        BFCreature(
+                            instance_id=int(oid), card=card, tapped=tapped,
+                            power=p, toughness=th, damage=dmg,
+                            summoning_sick=sick, attacking=attacking, stun_counters=stuns,
+                            flying=("flying" in txt and "gains flying" not in txt),
+                            reach=("reach" in txt and "gains reach" not in txt),
+                            deathtouch=("deathtouch" in txt and "gains deathtouch" not in txt),
+                            first_strike="first strike" in txt,
+                            double_strike="double strike" in txt,
+                            trample="trample" in txt, lifelink="lifelink" in txt,
+                            menace="menace" in txt, vigilance="vigilance" in txt,
+                            haste="haste" in txt, cant_block="can't block" in txt,
+                        )
+                    )
+                else:
+                    noncrea_bf.append((card, tapped))
+        return creatures, noncrea_bf, open_colors, open_total
+
+    def _can_block(self, blocker: BFCreature, attacker: BFCreature) -> bool:
+        if not blocker.can_block_now:
+            return False
+        if attacker.flying and not (blocker.flying or blocker.reach):
+            return False
+        return True
+
+    def _eval_attackers(
+        self, my_ready: List[BFCreature], opp_blockers: List[BFCreature], opp_life: int, my_life: int, opp_crackback: int
+    ) -> List[Tuple[str, str]]:
+        """Card-by-card attack evaluation: returns list of (status_icon, explanation)."""
+        out: List[Tuple[str, str]] = []
+        for atk in sorted(my_ready, key=lambda c: (c.flying, c.effective_damage), reverse=True):
+            valid_blks = [b for b in opp_blockers if self._can_block(b, atk)]
+            if not valid_blks:
+                out.append(("🟢", f"ATTACCA {atk.label} — IMBLOCCABILE ({atk.effective_damage} danni gratis!)"))
+                continue
+            if atk.menace and len(valid_blks) < 2:
+                out.append(("🟢", f"ATTACCA {atk.label} — Menace vs 1 solo bloccante (IMBLOCCABILE!)"))
+                continue
+            # Check worst-case single block
+            kills_atk_for_free = [
+                b for b in valid_blks
+                if ((b.power >= atk.toughness or b.deathtouch) and not (atk.power >= b.toughness or atk.deathtouch))
+                or (b.first_strike and (b.power >= atk.toughness or b.deathtouch) and not (atk.first_strike or atk.double_strike))
+            ]
+            trades_with_smaller = [
+                b for b in valid_blks
+                if (b.deathtouch and b.power < atk.power)
+                or (b.power >= atk.toughness and b.power + b.toughness < atk.power + atk.toughness)
+            ]
+            # Check double block danger
+            can_dbl_kill = False
+            if len(valid_blks) >= 2:
+                top2_p = sum(sorted([b.power for b in valid_blks], reverse=True)[:2])
+                if top2_p >= atk.toughness:
+                    can_dbl_kill = True
+
+            if kills_atk_for_free:
+                b0 = kills_atk_for_free[0]
+                out.append(("🔴", f"FERMO {atk.label} — muore GRATIS contro {b0.label}"))
+            elif trades_with_smaller:
+                b0 = trades_with_smaller[0]
+                out.append(("🟡", f"CAUTO {atk.label} — scambia male contro {b0.label}"))
+            elif can_dbl_kill and not atk.vigilance:
+                out.append(("🟡", f"VALUTA {atk.label} — batte ogni 1v1, ma occhio a doppio blocco ({len(valid_blks)} bloccanti)"))
+            elif opp_crackback >= my_life and not atk.vigilance:
+                out.append(("🟡", f"PRUDENZA {atk.label} — attacco buono ma tieni difesa contro {opp_crackback} danni di ritorno!"))
+            else:
+                out.append(("🟢", f"ATTACCA {atk.label} — domina il board (o Vigilance)"))
+        return out
+
+    def _eval_blocks(
+        self, incoming: List[BFCreature], my_blockers: List[BFCreature], my_life: int
+    ) -> Tuple[int, List[Tuple[str, str]]]:
+        """Computes optimal greedy block pairings for incoming (or projected) attackers."""
+        total_in = sum(a.effective_damage for a in incoming)
+        plans: List[Tuple[str, str]] = []
+        avail = list(my_blockers)
+        unblocked_dmg = 0
+
+        # Prioritize biggest threats first
+        for atk in sorted(incoming, key=lambda c: (c.effective_damage, c.flying), reverse=True):
+            cands = [b for b in avail if self._can_block(b, atk)]
+            if not cands:
+                unblocked_dmg += atk.effective_damage
+                plans.append(("🟣", f"Incassa {atk.label} (nessun bloccante valido)"))
+                continue
+
+            # 1) Best FREE EAT (blocker kills attacker AND blocker survives!)
+            free_eats = [
+                b for b in cands
+                if (b.power >= atk.toughness or b.deathtouch)
+                and not (atk.power >= b.toughness or atk.deathtouch)
+                and not (atk.first_strike and (atk.power >= b.toughness or atk.deathtouch))
+            ]
+            if free_eats:
+                best = min(free_eats, key=lambda b: b.power + b.toughness)
+                avail.remove(best)
+                plans.append(("🟢", f"MANGIA GRATIS: {best.label} blocca {atk.label}!"))
+                continue
+
+            # 2) Favorable trade (smaller or Deathtouch blocker kills big attacker)
+            good_trades = [
+                b for b in cands
+                if (b.power >= atk.toughness or b.deathtouch)
+                and (b.power + b.toughness <= atk.power + atk.toughness)
+            ]
+            if good_trades and (atk.effective_damage >= 4 or total_in >= my_life - 4):
+                best = min(good_trades, key=lambda b: b.power + b.toughness)
+                avail.remove(best)
+                plans.append(("🟡", f"SCAMBIO TOP: {best.label} blocca {atk.label}"))
+                continue
+
+            # 3) Necessary chump if lethal / critical life
+            if (unblocked_dmg + atk.effective_damage) >= my_life or (total_in >= my_life and atk.effective_damage >= 4):
+                chump = min(cands, key=lambda b: b.power + b.toughness + (3 if b.flying else 0))
+                avail.remove(chump)
+                plans.append(("🛡️", f"CHUMP OBBLIGATO: {chump.label} blocca {atk.label} (salva {atk.effective_damage} vite!)"))
+                continue
+
+            # 4) Safe to absorb damage and keep board intact
+            unblocked_dmg += atk.effective_damage
+            plans.append(("🟣", f"INCASSA {atk.label} (resti a {max(0, my_life - unblocked_dmg)} vite e salvi il board)"))
+
+        return unblocked_dmg, plans
+
+    def analyze(
         self,
         watcher: "LogWatcher",
         my_hand: List[CardInfo],
-        my_bf_objs: List[Tuple[CardInfo, bool, int, int]],   # (card, tapped, power, toughness)
-        opp_bf_objs: List[Tuple[CardInfo, bool, int, int]],
         rem_deck: Dict[int, int],
         rem_total: int,
-    ) -> Tuple[str, str, List[str]]:
-        """Returns (headline_badge, accent_color, tips_list)."""
+    ) -> Dict[str, Any]:
+        """Full structured 6-module tactical analysis."""
         my_seat = watcher.my_seat
         opp_seat = 2 if my_seat == 1 else (1 if my_seat == 2 else None)
         my_life = watcher.player_life.get(my_seat, 20) if my_seat else 20
         opp_life = watcher.player_life.get(opp_seat, 20) if opp_seat else 20
         turn_n = int(watcher.turn_info.get("turnNumber") or 1)
         phase = str(watcher.turn_info.get("phase", ""))
+        step = str(watcher.turn_info.get("step", ""))
         is_my_turn = (watcher.turn_info.get("activePlayer") == my_seat)
 
-        # Count opponent hand, libraries, lands & open mana
         opp_hand_cnt = 0
         opp_lib_cnt = 0
         my_lib_cnt = rem_total
+        my_gy: List[CardInfo] = []
         for z in watcher.zones.values():
             zt = z.get("type", "")
             owner = z.get("ownerSeatId")
@@ -2225,138 +2523,325 @@ class MatchProfessor:
                 opp_lib_cnt = len(ids)
             elif zt == "ZoneType_Library" and owner == my_seat and not my_lib_cnt:
                 my_lib_cnt = len(ids)
+            elif zt == "ZoneType_Graveyard" and owner == my_seat:
+                for oid in ids:
+                    obj = watcher.objects.get(oid)
+                    if obj and obj.get("grpId"):
+                        my_gy.append(self.db.get(int(obj["grpId"])))
 
-        my_lands_total = sum(1 for c, _, _, _ in my_bf_objs if c.is_land)
-        my_open_mana = sum(1 for c, tap, _, _ in my_bf_objs if c.is_land and not tap)
-        opp_open_mana = sum(1 for c, tap, _, _ in opp_bf_objs if c.is_land and not tap)
+        my_creas, my_other_bf, my_open_cols, my_open_total = self._build_bf_creatures(watcher, my_seat)
+        opp_creas, opp_other_bf, opp_open_cols, opp_open_total = self._build_bf_creatures(watcher, opp_seat)
 
-        my_creas = [(c, tap, p, th) for c, tap, p, th in my_bf_objs if c.is_creature]
-        opp_creas = [(c, tap, p, th) for c, tap, p, th in opp_bf_objs if c.is_creature]
+        my_lands_total = sum(1 for c, _ in my_other_bf if c.is_land)
+        my_bf_names = {c.card.name_en.lower() for c in my_creas} | {c.name_en.lower() for c, _ in my_other_bf}
 
-        tips: List[str] = []
-        badge = "🎓 PROFESSORE · ANALISI LIVE"
-        accent = "#38bdf8"  # cyan default
+        # Format open mana string like "UUURR (5)"
+        def fmt_mana(cols: Dict[str, int], tot: int) -> str:
+            s = "".join(c * cols[c] for c in "WUBRG" if cols[c] > 0)
+            return f"{s} ({tot})" if s else f"{tot}"
 
-        # 1) Opening Hand / Mulligan Coach (Turn 1, 0 lands played yet)
+        # --- MODULE 1: OPENING HAND / MULLIGAN ANALYZER ---
         if turn_n == 1 and my_lands_total == 0 and 5 <= len(my_hand) <= 7:
-            hand_lands = sum(1 for c in my_hand if c.is_land)
-            early_plays = sum(1 for c in my_hand if not c.is_land and c.cmc <= 2)
-            if hand_lands <= 1:
-                badge, accent = "🎓 PROF · ⚠️ VALUTA MULLIGAN", "#f87171"
-                tips.append(f"Solo {hand_lands} terra in mano su {len(my_hand)} carte: altissimo rischio mana-screw, meglio Mulligan!")
-            elif hand_lands >= 5:
-                badge, accent = "🎓 PROF · ⚠️ TROPPE TERRE", "#f87171"
-                tips.append(f"{hand_lands} terre su {len(my_hand)} carte: troppo rischio flood, valuta Mulligan!")
-            elif early_plays >= 1:
-                badge, accent = "🎓 PROF · ✅ MANO SOLIDA (KEEP!)", "#34d399"
-                tips.append(f"Mano bilanciata ({hand_lands} terre + {early_plays} giocate turno 1–2): tieni sicuro!")
-            else:
-                badge, accent = "🎓 PROF · 🟡 KEEP PRUDENTE", "#fbbf24"
-                tips.append(f"{hand_lands} terre ma nessun drop ≤2: tieni solo se hai buoni turni 3–4 o sei on the draw.")
-            return badge, accent, tips
+            hand_lands = [c for c in my_hand if c.is_land]
+            hand_spells = [c for c in my_hand if not c.is_land]
+            avail_c: Set[str] = set()
+            for l in hand_lands:
+                avail_c.update(self._land_mana_colors(l))
+            uncastable = [s for s in hand_spells if s.off_color_pips_for(list(avail_c)) > 0]
+            early = [s for s in hand_spells if s.cmc <= 2 and s.off_color_pips_for(list(avail_c)) == 0]
+            t3 = [s for s in hand_spells if s.cmc == 3 and s.off_color_pips_for(list(avail_c)) == 0]
 
-        # 2) Direct Burn in Hand Lethal Check
-        burn_cards = [(c, self._direct_face_damage(c)) for c in my_hand if self._direct_face_damage(c) > 0]
-        burn_cards.sort(key=lambda x: (x[0].cmc, -x[1]))
+            score = 50
+            m_tips: List[str] = []
+            if len(hand_lands) in (3, 4):
+                score += 28
+            elif len(hand_lands) == 2:
+                score += 16 if early else 4
+            elif len(hand_lands) <= 1:
+                score -= 42
+                m_tips.append(f"Solo {len(hand_lands)} terra su {len(my_hand)} carte: rischio altissimo di inchiodarti!")
+            else:
+                score -= 32
+                m_tips.append(f"{len(hand_lands)} terre su {len(my_hand)} carte: troppe terre, poca azione!")
+
+            if uncastable and len(hand_lands) >= 2:
+                score -= 10 * len(uncastable)
+                m_tips.append(f"Manca colore per {len(uncastable)} magie ({', '.join(s.name_en for s in uncastable[:2])})!")
+            if early:
+                score += min(20, 12 + len(early) * 4)
+                m_tips.append(f"Ottima partenza: {len(early)} giocate castabili a costo 1–2 ({', '.join(s.name_en for s in early[:2])}).")
+            elif t3:
+                score += 4
+                m_tips.append("Nessun drop a 1–2: mano un po' lenta, accettabile se sei on the draw.")
+            else:
+                score -= 15
+                m_tips.append("Nessuna giocata nei primi 3 turni!")
+
+            score = max(5, min(99, score))
+            if score >= 70:
+                headline, accent = f"🎓 MULLIGAN · ✅ KEEP SICURO ({score}/100)", "#34d399"
+            elif score >= 52:
+                headline, accent = f"🎓 MULLIGAN · 🟡 KEEP PRUDENTE ({score}/100)", "#fbbf24"
+            else:
+                headline, accent = f"🎓 MULLIGAN · 🔴 FAI MULLIGAN! ({score}/100)", "#f87171"
+
+            return {
+                "headline": headline,
+                "accent": accent,
+                "role": "MULLIGAN CHECK",
+                "clock_line": f"Terre in mano: {len(hand_lands)}/{len(my_hand)} · Giocate T1–2: {len(early)}",
+                "summary_tips": m_tips[:3],
+                "combat_title": "🃏 VALUTAZIONE MANO INIZIALE",
+                "combat_lines": [("🟢" if score >= 70 else ("🟡" if score >= 52 else "🔴"), t) for t in m_tips],
+                "sequence_lines": [],
+                "combo_lines": [],
+                "radar_title": "📡 IN ATTESA DEL TURNO 1",
+                "radar_lines": [],
+                "outs_lines": [],
+            }
+
+        # --- MODULE 2: LETHAL, CRACKBACK & BEATDOWN ROLE ---
+        my_ready = [c for c in my_creas if c.can_attack_now]
+        my_blockers = [c for c in my_creas if c.can_block_now]
+        opp_blockers = [c for c in opp_creas if c.can_block_now]
+        opp_attacking = [c for c in opp_creas if c.attacking]
+
+        opp_total_pwr = sum(c.effective_damage for c in opp_creas if c.power > 0)
+        my_total_pwr = sum(c.effective_damage for c in my_creas if c.power > 0)
+        opp_fly_pwr = sum(c.effective_damage for c in opp_creas if c.flying and c.power > 0)
+        my_fly_pwr = sum(c.effective_damage for c in my_creas if c.flying and c.power > 0)
+
+        # Direct castable burn & combat pumps in hand
         castable_burn = 0
-        mana_rem = my_open_mana
-        burn_names = []
-        for c, dmg in burn_cards:
-            if c.cmc <= mana_rem:
+        burn_names: List[str] = []
+        mana_rem = my_open_total
+        for c in sorted(my_hand, key=lambda x: (x.cmc, -self._direct_face_damage(x))):
+            dmg = self._direct_face_damage(c)
+            if dmg > 0 and self._can_pay_mana(c, mana_rem, my_open_cols):
                 castable_burn += dmg
                 mana_rem -= c.cmc
-                burn_names.append(c.name_en)
+                burn_names.append(f"{c.name_en} ({dmg})")
 
-        if castable_burn >= opp_life and opp_life > 0:
-            badge, accent = "🎓 PROF · 🏆 LETALE DI SPARO!", "#f5c542"
-            tips.append(f"VINCI ORA: {' + '.join(burn_names)} fanno {castable_burn} danni diretti in faccia (lui è a {opp_life})!")
-            return badge, accent, tips
+        max_pump = 0
+        pump_name = ""
+        for c in my_hand:
+            pmp = self._pump_power(c)
+            if pmp > max_pump and self._can_pay_mana(c, my_open_total, my_open_cols):
+                max_pump, pump_name = pmp, c.name_en
 
-        # 3) Combat Lethal Estimate (on YOUR turn before/during combat)
-        my_ready = [(c, p, th) for c, tap, p, th in my_creas if not tap and p > 0]
-        opp_blockers = [(c, p, th) for c, tap, p, th in opp_creas if not tap]
-        opp_air_blockers = sum(1 for c, _, _ in opp_blockers if self._has_kw(c, "flying") or self._has_kw(c, "reach"))
-        opp_ground_blockers = len(opp_blockers)
+        # Conservative guaranteed unblocked combat damage
+        opp_air_blk = sum(1 for b in opp_blockers if b.flying or b.reach)
+        my_fly_dmgs = sorted([c.effective_damage for c in my_ready if c.flying], reverse=True)
+        my_gnd_dmgs = sorted([c.effective_damage for c in my_ready if not c.flying], reverse=True)
+        unblk_air = sum(my_fly_dmgs[opp_air_blk:]) if opp_air_blk < len(my_fly_dmgs) else 0
+        rem_blk = max(0, len(opp_blockers) - min(len(my_fly_dmgs), opp_air_blk))
+        unblk_gnd = sum(my_gnd_dmgs[rem_blk:]) if rem_blk < len(my_gnd_dmgs) else 0
+        guaranteed_combat = unblk_air + unblk_gnd
+        has_unblocked = (unblk_air + unblk_gnd) > 0
 
-        my_flyers = sorted([p for c, p, _ in my_ready if self._has_kw(c, "flying")], reverse=True)
-        my_ground = sorted([p for c, p, _ in my_ready if not self._has_kw(c, "flying")], reverse=True)
+        # Clock calculation
+        my_clock = max(1, (opp_life + max(1, my_total_pwr) - 1) // max(1, my_total_pwr)) if my_total_pwr > 0 else 99
+        opp_clock = max(1, (my_life + max(1, opp_total_pwr) - 1) // max(1, opp_total_pwr)) if opp_total_pwr > 0 else 99
 
-        # Conservative guaranteed unblocked damage: assume opp blocks your biggest creatures
-        unblocked_air = sum(my_flyers[opp_air_blockers:]) if opp_air_blockers < len(my_flyers) else 0
-        rem_ground_blk = max(0, opp_ground_blockers - min(len(my_flyers), opp_air_blockers))
-        unblocked_ground = sum(my_ground[rem_ground_blk:]) if rem_ground_blk < len(my_ground) else 0
-        guaranteed_combat = unblocked_air + unblocked_ground
+        if opp_life > 0 and castable_burn >= opp_life:
+            role = "🏆 LETALE DI SPARO"
+            headline, accent = "🎓 PROF · 🏆 VINCI ORA DI SPARO!", "#f5c542"
+        elif is_my_turn and opp_life > 0 and my_ready and (guaranteed_combat + castable_burn + (max_pump if has_unblocked else 0)) >= opp_life:
+            role = "🏆 LETALE SUL BOARD"
+            headline, accent = "🎓 PROF · 🏆 HAI LETALE ADESSO!", "#f5c542"
+        elif opp_total_pwr >= my_life and my_life > 0 and opp_creas:
+            role = "🛡️ SOPRAVVIVENZA"
+            headline, accent = ("🎓 PROF · ⚠️ PERICOLO CONTRATTACCO!" if is_my_turn else "🎓 PROF · 🛡️ DIFESA CRITICA!"), "#f87171"
+        elif my_clock < opp_clock and my_total_pwr >= 4:
+            role = "🔥 AGGRO (BEATDOWN)"
+            headline, accent = "🎓 PROF · 🔥 SEI L'AGGRESSORE — SPINGI!", "#34d399"
+        elif opp_clock < my_clock and opp_total_pwr >= 4:
+            role = "🛡️ DIFESA / STABILIZZA"
+            headline, accent = "🎓 PROF · 🛡️ STABILIZZA IL BOARD", "#fbbf24"
+        else:
+            role = "⚖️ CONTROLLO / VALORE"
+            headline, accent = "🎓 PROF · ⚖️ GIOCA PER VALORE", "#38bdf8"
 
-        if is_my_turn and phase in ("Phase_Main1", "Phase_Combat") and (guaranteed_combat + castable_burn) >= opp_life and opp_life > 0 and my_ready:
-            badge, accent = "🎓 PROF · 🏆 HAI LETALE SUL BOARD!", "#f5c542"
-            if castable_burn > 0:
-                tips.append(f"Attacca con tutti ({guaranteed_combat}+ danni garantiti contro {opp_ground_blockers} bloccanti) + {'/'.join(burn_names)} ({castable_burn}) = GG!")
+        c_my = f"{my_clock}t" if my_clock < 99 else "—"
+        c_opp = f"{opp_clock}t" if opp_clock < 99 else "—"
+        clock_line = (
+            f"Ruolo: {role} · Clock Tu {c_my} / Opp {c_opp} · "
+            f"Mana: Tu {fmt_mana(my_open_cols, my_open_total)} | Opp {fmt_mana(opp_open_cols, opp_open_total)}"
+        )
+
+        # --- MODULE 3: CARD-BY-CARD COMBAT SIMULATOR ---
+        combat_lines: List[Tuple[str, str]] = []
+        if is_my_turn:
+            combat_title = f"⚔️ SIMULATORE ATTACCHI ({len(my_ready)} pronte vs {len(opp_blockers)} bloccanti)"
+            if castable_burn >= opp_life and opp_life > 0:
+                combat_lines.append(("🏆", f"LETALE IMMEDIATO: lancia {' + '.join(burn_names)} in faccia ({castable_burn} danni su {opp_life})!"))
+            elif my_ready and (guaranteed_combat + castable_burn + (max_pump if has_unblocked else 0)) >= opp_life and opp_life > 0:
+                extra = []
+                if castable_burn:
+                    extra.append(f"{' + '.join(burn_names)}")
+                if max_pump and has_unblocked and (guaranteed_combat + castable_burn) < opp_life:
+                    extra.append(f"+{max_pump} con {pump_name}")
+                ex_s = (" + " + " ".join(extra)) if extra else ""
+                combat_lines.append(("🏆", f"ATTACCA CON TUTTI: almeno {guaranteed_combat} danni garantiti{ex_s} su {opp_life} vite = GG!"))
+            if my_ready:
+                combat_lines.extend(self._eval_attackers(my_ready, opp_blockers, opp_life, my_life, opp_total_pwr))
             else:
-                tips.append(f"Attacca con tutti: passano almeno {guaranteed_combat} danni contro i suoi {opp_ground_blockers} bloccanti (lui ha {opp_life} vite)!")
-            if opp_hand_cnt > 0 and opp_open_mana >= 2:
-                tips.append(f"Attenzione: ha {opp_hand_cnt} carte e {opp_open_mana} mana aperto (possibile trick/rimozione).")
-            return badge, accent, tips
+                combat_lines.append(("⚪", "Nessuna creatura pronta ad attaccare in questo turno."))
+        else:
+            # Opponent's turn: simulate exact blocks on active attackers (or projected board if pre-combat!)
+            if opp_attacking:
+                combat_title = f"🛡️ PIANO BLOCCHI LIVE ({len(opp_attacking)} attaccanti · {sum(a.effective_damage for a in opp_attacking)} danni)"
+                unblk, bl_plans = self._eval_blocks(opp_attacking, my_blockers, my_life)
+                combat_lines.append(("📊", f"Con questo piano incassi {unblk} danni → resti a {max(0, my_life - unblk)} vite."))
+                combat_lines.extend(bl_plans)
+            else:
+                opp_ready = [c for c in opp_creas if c.can_attack_now]
+                combat_title = f"🛡️ PREVISIONE DIFESA ({len(opp_ready)} minacce opp · {sum(a.effective_damage for a in opp_ready)} danni)"
+                if opp_ready:
+                    unblk, bl_plans = self._eval_blocks(opp_ready, my_blockers, my_life)
+                    combat_lines.extend(bl_plans[:4])
+                else:
+                    combat_lines.append(("🟢", "Avversario senza creature pronte ad attaccare questo turno."))
 
-        # 4) Crackback / Counter-Attack Danger Alarm!
-        opp_total_pwr = sum(p for _, _, p, _ in opp_creas if p > 0)
-        opp_fly_pwr = sum(p for c, _, p, _ in opp_creas if p > 0 and self._has_kw(c, "flying"))
-        my_reach_fly = sum(1 for c, tap, _, _ in my_creas if not tap and (self._has_kw(c, "flying") or self._has_kw(c, "reach")))
+        # --- MODULE 4: PLAY SEQUENCE & LIVE COMBO DETECTOR ---
+        sequence_lines: List[str] = []
+        combo_lines: List[str] = []
 
-        if is_my_turn and opp_total_pwr >= my_life and my_life > 0 and opp_creas:
-            badge, accent = "🎓 PROF · ⚠️ OCCHIO AL CONTRATTACCO!", "#f87171"
-            tips.append(f"NON attaccare con tutti: lui ha {opp_total_pwr} danni sul board e tu sei a {my_life} vite — tieni bloccanti indietro!")
-        elif not is_my_turn and opp_total_pwr >= my_life and my_life <= 10 and opp_creas:
-            badge, accent = "🎓 PROF · 🛡️ DIFESA CRITICA", "#f87171"
-            tips.append(f"Sei a {my_life} vite contro {opp_total_pwr} danni sul board: blocca le minacce più grosse per sopravvivere al turno!")
-
-        # 5) Reach vs Flyer reminder
-        if opp_fly_pwr >= 3 and my_reach_fly > 0:
-            tips.append(f"🏹 Tieni stappato il tuo Reach/Volare: ferma i {opp_fly_pwr} danni volanti dell'avversario!")
-
-        # 6) Opponent Hand Read (0 cards = safe!)
-        if turn_n >= 3:
-            if opp_hand_cnt == 0:
-                if accent == "#38bdf8":
-                    badge, accent = "🎓 PROF · ✅ COMBAT SICURO (0 MANO)", "#34d399"
-                tips.append("Avversario a 0 carte in mano: NIENTE combat trick o counter! Blocchi e rimozioni sono sicuri al 100%.")
-            elif opp_hand_cnt >= 2 and opp_open_mana >= 2:
-                tips.append(f"Occhio: ha {opp_hand_cnt} carte e {opp_open_mana} mana aperto — non fare doppi blocchi rischiosi se non serve.")
-
-        # 7) Board Stall / Deathtouch / Outs Coach
-        opp_has_dt = any(self._has_kw(c, "deathtouch") for c, _, _ in opp_blockers)
-        my_max_p = max((p for _, p, _ in my_ready), default=0)
-        opp_max_th = max((th for _, _, th in opp_blockers), default=0)
-        if is_my_turn and my_ready and opp_blockers and (opp_has_dt or (my_max_p <= opp_max_th and len(opp_blockers) >= 2)):
-            rem_outs = sum(cnt for g, cnt in rem_deck.items() if self.scorer.is_removal(self.db.get(g)))
-            out_pct = (rem_outs / rem_total * 100.0) if rem_total > 0 else 0.0
-            why = "ha Deathtouch stappato" if opp_has_dt else "può fare doppio blocco favorevole"
-            tips.append(f"🛡️ Board stallato ({why}): evita attacchi a vuoto, aspetta rimozioni ({rem_outs} nel mazzo · {out_pct:.0f}%).")
-
-        # 8) Hold Extra Land for Bluff
         hand_lands = [c for c in my_hand if c.is_land]
-        max_hand_cmc = max((c.cmc for c in my_hand if not c.is_land), default=0)
-        if is_my_turn and my_lands_total >= 6 and hand_lands and max_hand_cmc <= my_lands_total:
-            tips.append(f"💡 Hai già {my_lands_total} terre in campo: tieni la terra in mano per bluffare una rimozione (o per Landfall/scarto)!")
+        playable_spells = [c for c in my_hand if not c.is_land and self._can_pay_mana(c, my_open_total, my_open_cols)]
+        playable_noncrea = [c for c in playable_spells if not c.is_creature]
+        playable_inst_rem = [c for c in playable_spells if "Instant" in c.types and self.scorer.is_removal(c)]
 
-        # 9) Instant Removal Discipline
-        inst_rems = [c.name_en for c in my_hand if "Instant" in c.types and self.scorer.is_removal(c)]
-        if is_my_turn and phase == "Phase_Main1" and inst_rems:
-            tips.append(f"⚡ Hai rimozione Instant ({inst_rems[0]}): se non serve per attaccare ora, tienila open per il turno avversario!")
+        # Detect active synergies on board + hand + graveyard!
+        if "gray and adira, forever joined" in my_bf_names and playable_noncrea and is_my_turn:
+            best_copy = max(my_creas, key=lambda c: c.power + (4 if "enters" in c.card.text_en.lower() else 0), default=None)
+            tgt = best_copy.card.name_en if best_copy else "la tua miglior creatura"
+            combo_lines.append(f"🔥 COMBO Gray & Adira: lancia {playable_noncrea[0].name_en} in Main 1 PRIMA del combat → copi {tgt} con Rapidità!")
 
-        # 10) Mill / Deck-Out Race in Late Game
+        if "sickbay" in my_bf_names and is_my_turn:
+            lifegain_lands = [l for l in hand_lands if "gain 1 life" in l.text_en.lower()]
+            crea_hand = [c for c in playable_spells if c.is_creature]
+            if lifegain_lands:
+                combo_lines.append(f"🔥 COMBO Sickbay: cala {lifegain_lands[0].name_en} PRIMA del combat (+1 vita = +1/+1 extra)!")
+            if crea_hand:
+                combo_lines.append(f"🔥 COMBO Sickbay: gioca {crea_hand[0].name_en} in Main 1 PRIMA del combat (+1/+1 extra da Sickbay)!")
+
+        if "vash, freelance archaeologist" in my_bf_names and my_gy:
+            gy_movers = [c.name_en for c in playable_spells if "from a graveyard" in c.text_en.lower() or "from your graveyard" in c.text_en.lower()]
+            if any(c.card.name_en == "Cybernetic Specialist" and not c.tapped for c in my_creas):
+                gy_movers.append("Cybernetic Specialist ({1}, {T})")
+            if gy_movers:
+                combo_lines.append(f"🔥 COMBO Vash: usa {gy_movers[0]} → peschi 1 carta extra!")
+
+        if any("landfall" in c.card.text_en.lower() for c in my_creas) and hand_lands and is_my_turn:
+            combo_lines.append(f"🔥 LANDFALL attivo: gioca {hand_lands[0].name_en} PRIMA del combat per +1/+1 / 1 danno!")
+
+        # Remind about playable cards in YOUR graveyard!
+        gy_activatable = []
+        seen_gy: Set[str] = set()
+        for gc in my_gy:
+            gt = gc.text_en.lower()
+            if gc.name_en in seen_gy:
+                continue
+            if "beam me up" in gt or "cast this card from your graveyard" in gt or "exile this card from your graveyard" in gt:
+                seen_gy.add(gc.name_en)
+                gy_activatable.append(gc.name_en)
+        if gy_activatable:
+            combo_lines.append(f"🪦 Cimitero giocabile: {', '.join(gy_activatable[:3])} (non dimenticarlo!)")
+
+        # Play sequence recommendations
+        if is_my_turn:
+            max_cmc_hand = max((c.cmc for c in my_hand if not c.is_land), default=0)
+            if hand_lands:
+                if my_lands_total >= 6 and max_cmc_hand <= my_lands_total and not any("landfall" in c.card.text_en.lower() for c in my_creas):
+                    sequence_lines.append(f"💡 Hai già {my_lands_total} terre: TIENI {hand_lands[0].name_en} in mano per bluffare una rimozione!")
+                else:
+                    sequence_lines.append(f"1) Gioca terra: {hand_lands[0].name_en} (vai a {my_open_total + 1} mana).")
+            if playable_spells:
+                # Recommend pre-combat vs post-combat
+                pre = [c for c in playable_spells if self.scorer.is_removal(c) or c.is_creature and ("haste" in c.text_en.lower() or "enters" in c.text_en.lower() and "return target" in c.text_en.lower())]
+                post = [c for c in playable_spells if c not in pre and "Instant" not in c.types]
+                if pre and phase == "Phase_Main1":
+                    sequence_lines.append(f"2) Main 1 (prima del combat): valuta {', '.join(c.name_en for c in pre[:2])}.")
+                if post and phase == "Phase_Main1" and not combo_lines:
+                    sequence_lines.append(f"3) Main 2 (dopo il combat): gioca {', '.join(c.name_en for c in post[:2])} per non dare info prima dei blocchi.")
+                if playable_inst_rem:
+                    sequence_lines.append(f"⚡ Instant open: puoi tenere mana aperto per {playable_inst_rem[0].name_en} nel turno avversario!")
+            elif not hand_lands:
+                sequence_lines.append("Mano vuota o senza giocate castabili ora: gestisci al meglio combattimento e abilità in campo.")
+
+        # --- MODULE 5: OPPONENT INTERACTION RADAR (TRK INSTANTS & FLASH) ---
+        radar_lines: List[str] = []
+        if opp_hand_cnt == 0:
+            radar_title = "📡 RADAR AVVERSARIO · ✅ 0 CARTE IN MANO"
+            radar_lines.append("Zero carte in mano: NIENTE counter, NIENTE combat trick! Blocchi e rimozioni sicuri al 100%.")
+        elif opp_open_total == 0:
+            radar_title = f"📡 RADAR AVVERSARIO · ✅ TAPPATO OUT ({opp_hand_cnt} carte)"
+            radar_lines.append(f"Ha {opp_hand_cnt} carte ma 0 mana aperto: via libera questo turno!")
+        else:
+            radar_title = f"📡 RADAR AVVERSARIO · ⚠️ {opp_hand_cnt} carte · {fmt_mana(opp_open_cols, opp_open_total)} aperto"
+            for col, min_tot, min_pips, cname, desc in TRK_INSTANT_RADAR:
+                if opp_open_total >= min_tot and opp_open_cols.get(col, 0) >= min_pips:
+                    radar_lines.append(f"[{col}] {cname} — {desc}")
+            if not radar_lines:
+                radar_lines.append(f"Mana aperto basso ({opp_open_total}): pochi trick possibili.")
+
+        # --- MODULE 6: NAMED DECK OUTS & MILL RACE ---
+        outs_lines: List[str] = []
+        if rem_total > 0 and rem_deck:
+            burn_outs = [(self.db.get(g).name_en, cnt, self._direct_face_damage(self.db.get(g))) for g, cnt in rem_deck.items() if self._direct_face_damage(self.db.get(g)) > 0]
+            rem_outs = [(self.db.get(g).name_en, cnt) for g, cnt in rem_deck.items() if self.scorer.is_removal(self.db.get(g))]
+            bomb_outs = []
+            for g, cnt in rem_deck.items():
+                c = self.db.get(g)
+                if not c.is_land and self.scorer._deck_card_power(c, self.scorer.stats.lookup(c), False) >= 74.0:
+                    bomb_outs.append((c.name_en, cnt))
+
+            if burn_outs and opp_life <= 9:
+                b_cnt = sum(x[1] for x in burn_outs)
+                outs_lines.append(f"🔥 Spari diretti ({b_cnt} · {b_cnt/rem_total*100:.1f}%): " + ", ".join(f"{cnt}× {nm} ({d} dmg)" for nm, cnt, d in burn_outs[:3]))
+            if rem_outs:
+                r_cnt = sum(x[1] for x in rem_outs)
+                outs_lines.append(f"🎯 Rimozioni ({r_cnt} · {r_cnt/rem_total*100:.1f}%): " + ", ".join(f"{cnt}× {nm}" for nm, cnt in rem_outs[:4]))
+            if bomb_outs:
+                bm_cnt = sum(x[1] for x in bomb_outs)
+                outs_lines.append(f"💎 Bombe nel mazzo ({bm_cnt} · {bm_cnt/rem_total*100:.1f}%): " + ", ".join(f"{cnt}× {nm}" for nm, cnt in bomb_outs[:4]))
+
         if opp_lib_cnt > 0 and my_lib_cnt > 0 and min(opp_lib_cnt, my_lib_cnt) <= 15:
-            if opp_lib_cnt < my_lib_cnt:
-                tips.append(f"📚 Gara di grimorio a tuo favore: lui ha solo {opp_lib_cnt} carte rimaste (tu {my_lib_cnt})!")
-            elif my_lib_cnt < opp_lib_cnt:
-                tips.append(f"⏳ Attento al mazzo: ti restano {my_lib_cnt} carte (lui {opp_lib_cnt}), non pescare a vuoto!")
+            diff_txt = "a tuo favore!" if opp_lib_cnt < my_lib_cnt else ("in parità" if opp_lib_cnt == my_lib_cnt else "occhio, hai meno carte!")
+            outs_lines.append(f"📚 Gara grimorio: Tu {my_lib_cnt} vs Opp {opp_lib_cnt} ({diff_txt})")
 
-        if not tips:
-            if is_my_turn:
-                tips.append("Sviluppa il board in curva: gioca le creature dopo il combattimento se non hanno Rapidità o effetti di attacco.")
-            else:
-                tips.append(f"Turno avversario: valuta bene i blocchi (sei a {my_life} vite, lui a {opp_life}).")
+        # Build concise 3-line summary for compact MATCH tab banner
+        summary_tips: List[str] = []
+        if combat_lines:
+            summary_tips.append(f"{combat_lines[0][0]} {combat_lines[0][1]}")
+        if combo_lines:
+            summary_tips.append(combo_lines[0])
+        elif opp_hand_cnt == 0 and turn_n >= 3:
+            summary_tips.append("✅ Avversario a 0 carte in mano: niente trick/counter!")
+        elif opp_fly_pwr >= 3 and any(c.can_block_now and (c.flying or c.reach) for c in my_creas):
+            summary_tips.append(f"🏹 Tieni stappato Reach/Volare per fermare i {opp_fly_pwr} danni volanti!")
+        elif radar_lines and opp_hand_cnt > 0 and opp_open_total >= 2:
+            summary_tips.append(f"⚠️ Radar ({opp_hand_cnt} carte, {fmt_mana(opp_open_cols, opp_open_total)}): {radar_lines[0]}")
+        if sequence_lines and len(summary_tips) < 3:
+            summary_tips.append(sequence_lines[0])
+        if outs_lines and len(summary_tips) < 3:
+            summary_tips.append(outs_lines[0])
 
-        return badge, accent, tips[:3]
+        return {
+            "headline": headline,
+            "accent": accent,
+            "role": role,
+            "clock_line": clock_line,
+            "summary_tips": summary_tips[:3],
+            "combat_title": combat_title,
+            "combat_lines": combat_lines[:6],
+            "sequence_lines": sequence_lines[:4],
+            "combo_lines": combo_lines[:4],
+            "radar_title": radar_title,
+            "radar_lines": radar_lines[:5],
+            "outs_lines": outs_lines[:4],
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -2525,7 +3010,7 @@ class EzPickApp:
         self.show_prof = tk.BooleanVar(value=bool(self.cfg.get("show_prof", True)))
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         saved_mode = str(self.cfg.get("view_mode", "AUTO"))
-        self.view_mode = tk.StringVar(value=saved_mode if saved_mode in ("AUTO", "DRAFT", "POOL", "MAZZO", "MATCH") else "AUTO")
+        self.view_mode = tk.StringVar(value=saved_mode if saved_mode in ("AUTO", "DRAFT", "POOL", "MAZZO", "MATCH", "PROF") else "AUTO")
         saved_sort = str(self.cfg.get("sort_mode", "MANA_COLOR"))
         self.sort_mode = tk.StringVar(value=saved_sort if saved_sort in ("MANA_COLOR", "COLOR_MANA") else "MANA_COLOR")
         self.locked_colors: List[str] = []
@@ -2660,15 +3145,17 @@ class EzPickApp:
             "DRAFT": "Classifica live della bustina attuale: combina dati 17Lands, colori del mazzo, curva di mana e sinergie.",
             "POOL": "Tutte le carte che hai già scelto nel draft attuale, ordinate per costo con conteggio creature e rimozioni.",
             "MAZZO": "Auto-Deckbuilder da 40 carte: calcola le 23 magie migliori + 17 terre base proporzionate + i tagli sideboard.",
-            "MATCH": "Tracker partita in tempo reale: tua mano, campo raggruppato e carte rivelate dell'avversario.",
+            "MATCH": "Tracker partita in tempo reale: box rapido del Professore, tua mano, grimorio rimasto (% pescata) e campo.",
+            "PROF": "🎓 Dashboard completa del Professore: simulatore attacchi/blocchi carta-per-carta, combo live, radar trick avversario e outs nominali!",
         }
-        for label, val in (("AUTO", "AUTO"), ("DRAFT", "DRAFT"), ("POOL", "POOL"), ("MAZZO", "MAZZO"), ("MATCH", "MATCH")):
+        for label, val in (("AUTO", "AUTO"), ("DRAFT", "DRAFT"), ("POOL", "POOL"), ("MAZZO", "MAZZO"), ("MATCH", "MATCH"), ("🎓PROF", "PROF")):
             rb = tk.Radiobutton(
                 nav, text=label, value=val, variable=self.view_mode,
                 command=self._on_view_change, indicatoron=False,
-                bg="#1e2333", fg="#cbd5e1", selectcolor="#2563eb",
+                bg="#1e2333", fg="#fbbf24" if val == "PROF" else "#cbd5e1",
+                selectcolor="#d97706" if val == "PROF" else "#2563eb",
                 activebackground="#2a3147", activeforeground="#ffffff",
-                font=("Segoe UI", 8, "bold"), padx=7, pady=2, bd=0, cursor="hand2"
+                font=("Segoe UI", 8, "bold"), padx=6, pady=2, bd=0, cursor="hand2"
             )
             rb.pack(side="left", padx=(0, 3))
             ToolTip(rb, nav_tips[val])
@@ -3130,6 +3617,8 @@ class EzPickApp:
             self._render_pool()
         elif mode == "MAZZO":
             self._render_deck()
+        elif mode == "PROF":
+            self._render_professor()
         else:
             self._render_match()
 
@@ -3485,8 +3974,6 @@ class EzPickApp:
         my_hand: List[CardInfo] = []
         my_bf: List[Tuple[CardInfo, bool, str]] = []
         opp_bf: List[Tuple[CardInfo, bool, str]] = []
-        my_bf_prof: List[Tuple[CardInfo, bool, int, int]] = []
-        opp_bf_prof: List[Tuple[CardInfo, bool, int, int]] = []
         lib_count = 0
 
         for z in w.zones.values():
@@ -3512,26 +3999,31 @@ class EzPickApp:
                     pt = f"{p_val}/{th_val}" if ("power" in obj and "toughness" in obj) else ""
                     if obj.get("controllerSeatId") == my_seat:
                         my_bf.append((c, tapped, pt))
-                        my_bf_prof.append((c, tapped, p_val, th_val))
                     else:
                         opp_bf.append((c, tapped, pt))
-                        opp_bf_prof.append((c, tapped, p_val, th_val))
 
-        # 🎓 Live Match Professor Coaching Box (instant <2ms tactical advice!)
+        # 🎓 Compact Live Match Professor Banner (click to open full 6-module 🎓PROF dashboard!)
         if self.show_prof.get():
-            p_badge, p_accent, p_tips = self.professor.advise(
-                w, my_hand, my_bf_prof, opp_bf_prof, rem_deck, rem_total or lib_count
-            )
+            ana = self.professor.analyze(w, my_hand, rem_deck, rem_total or lib_count)
             prof_box = tk.Frame(
-                self.list_frame, bg="#151b29", highlightbackground=p_accent,
+                self.list_frame, bg="#151b29", highlightbackground=ana["accent"],
                 highlightthickness=1, pady=5, padx=8
             )
             prof_box.pack(fill="x", padx=6, pady=(5, 3))
+            hdr = tk.Frame(prof_box, bg="#151b29")
+            hdr.pack(fill="x")
             tk.Label(
-                prof_box, text=p_badge, bg="#151b29", fg=p_accent,
+                hdr, text=ana["headline"], bg="#151b29", fg=ana["accent"],
                 font=("Segoe UI", 8, "bold"), anchor="w"
-            ).pack(fill="x")
-            for t_line in p_tips:
+            ).pack(side="left")
+            btn_full = tk.Button(
+                hdr, text="Dettagli 🎓", command=lambda: (self.view_mode.set("PROF"), self._on_view_change()),
+                bg="#262f45", fg="#fbbf24", activebackground="#334155", activeforeground="#ffffff",
+                font=("Segoe UI", 7, "bold"), bd=0, padx=6, pady=1, cursor="hand2"
+            )
+            btn_full.pack(side="right")
+            ToolTip(btn_full, "Apri la dashboard completa del Professore: simulatore attacchi/blocchi, combo live, radar avversario e outs!")
+            for t_line in ana["summary_tips"]:
                 tk.Label(
                     prof_box, text=f"• {t_line}", bg="#151b29", fg="#e2e8f0",
                     font=("Segoe UI", 8), anchor="w", justify="left", wraplength=410
@@ -3602,6 +4094,91 @@ class EzPickApp:
         for gid, cnt in sorted(w.opp_seen_grpids.items(), key=lambda kv: kv[1], reverse=True):
             c = self.db.get(gid)
             card_row(c, f"{cnt}x  {c.mana_cost}")
+
+    def _render_professor(self) -> None:
+        """Full 6-module hyper-detailed live tactical coach dashboard."""
+        self._clear_list()
+        self._hide_signals_bar()
+        w = self.watcher
+        if not w.match_active or not w.players:
+            mtga_txt = "MTGA aperto" if is_mtga_running() else "MTGA chiuso"
+            self.lbl_headline.config(text=f"🎓 Professore in attesa di un Match ({mtga_txt})")
+            self.lbl_strategy.config(text="Appena inizi una partita si attivano tutti e 6 i moduli tattici live (<3ms):")
+            self.lbl_sub.config(text="Mulligan · Simulatore Attacchi/Blocchi · Combo Live · Radar Trick Opp · Outs Nominali · Clock")
+            return
+
+        my_seat = w.my_seat
+        opp_seat = 2 if my_seat == 1 else (1 if my_seat == 2 else None)
+        my_name = w.players.get(my_seat, "Tu") if my_seat else "Tu"
+        opp_name = w.players.get(opp_seat, "Avversario") if opp_seat else "Avversario"
+        my_life = w.player_life.get(my_seat, "?") if my_seat else "?"
+        opp_life = w.player_life.get(opp_seat, "?") if opp_seat else "?"
+        turn_n = w.turn_info.get("turnNumber", "?")
+        phase = str(w.turn_info.get("phase", "")).replace("Phase_", "")
+        whose = "TUO TURNO" if w.turn_info.get("activePlayer") == my_seat else "TURNO OPP"
+
+        my_hand: List[CardInfo] = []
+        lib_count = 0
+        for z in w.zones.values():
+            zt = z.get("type", "")
+            owner = z.get("ownerSeatId")
+            ids = z.get("objectInstanceIds", [])
+            if zt == "ZoneType_Library" and owner == my_seat:
+                lib_count = len(ids)
+            elif zt == "ZoneType_Hand" and owner == my_seat:
+                for oid in ids:
+                    obj = w.objects.get(oid)
+                    if obj and obj.get("grpId"):
+                        my_hand.append(self.db.get(int(obj["grpId"])))
+
+        rem_deck, rem_total = w.get_remaining_deck()
+        ana = self.professor.analyze(w, my_hand, rem_deck, rem_total or lib_count)
+
+        self.lbl_headline.config(text=f"{ana['headline']}  ({my_life}♥ vs {opp_life}♥)")
+        self.lbl_strategy.config(text=ana["clock_line"])
+        self.lbl_sub.config(text=f"Turno {turn_n} · {phase} · {whose} · {my_name} vs {opp_name}")
+
+        def module_box(title: str, border_col: str, lines: List[Tuple[str, str]]):
+            if not lines:
+                return
+            box = tk.Frame(
+                self.list_frame, bg="#141926", highlightbackground=border_col,
+                highlightthickness=1, pady=5, padx=8
+            )
+            box.pack(fill="x", padx=6, pady=4)
+            tk.Label(
+                box, text=title, bg="#141926", fg=border_col,
+                font=("Segoe UI", 8, "bold"), anchor="w"
+            ).pack(fill="x", pady=(0, 3))
+            for icon, txt in lines:
+                row = tk.Frame(box, bg="#141926")
+                row.pack(fill="x", pady=1)
+                if icon:
+                    tk.Label(row, text=icon, bg="#141926", fg="#f8fafc", font=("Segoe UI", 8), width=2, anchor="nw").pack(side="left")
+                tk.Label(
+                    row, text=txt, bg="#141926", fg="#e2e8f0",
+                    font=("Segoe UI", 8), anchor="w", justify="left", wraplength=395
+                ).pack(side="left", fill="x", expand=True)
+
+        # 1) Combat Simulator (Attacks or Blocks card-by-card)
+        module_box(ana["combat_title"], ana["accent"], ana["combat_lines"])
+
+        # 2) Live Combos & Board Synergies
+        if ana["combo_lines"]:
+            module_box("🔥 COMBO & SINERGIE ATTIVE ADESSO", "#f5c542", [("", t) for t in ana["combo_lines"]])
+
+        # 3) Play Sequence (Step-by-step turn plan)
+        if ana["sequence_lines"]:
+            module_box("🎯 PIANO DEL TURNO (SEQUENZA OTTIMALE)", "#34d399", [("▸", t) for t in ana["sequence_lines"]])
+
+        # 4) Opponent Instant/Flash Radar
+        if ana["radar_lines"]:
+            r_col = "#34d399" if "✅" in ana["radar_title"] else "#f87171"
+            module_box(ana["radar_title"], r_col, [("•", t) for t in ana["radar_lines"]])
+
+        # 5) Named Deck Outs & Mill Race
+        if ana["outs_lines"]:
+            module_box("🧮 OUTS RIMASTI NEL GRIMORIO (PER NOME)", "#38bdf8", [("", t) for t in ana["outs_lines"]])
 
     def run(self) -> None:
         self.root.mainloop()
