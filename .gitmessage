@@ -1,0 +1,7 @@
+# <type>(<scope>): <short imperative summary>
+#
+# Types: feat | fix | perf | refactor | docs | test | ci | chore
+# Examples:
+#   feat(professor): add opponent instant radar for TRK
+#   fix(deckbuilder): enforce Karsten 7-source floor for secondary color
+#   chore(release): prepare v1.5.0
